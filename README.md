@@ -4,6 +4,10 @@
 
 **A small, opinionated semantic knowledge store for .NET 10.**
 
+> **Source-available licensing (not open source).** SemanticKnowledge.NET is free for personal, noncommercial projects. Business use, monetized projects, and commercial distribution require a separate license. Building a competing hosted wiki/knowledge/documentation platform, or a competing Sayou case-management/EHR/vocational-services product, requires an expressly negotiated written exception—even with an ordinary commercial license. See the [full license](LICENSE), [current licensing and pricing](https://sayou.io/pricing), or [contact Sayou](https://sayou.io/Contact) if the edition is not listed.
+>
+> **Prefer a managed experience?** Interested in a hosted documentation or AI-accessible knowledge solution instead of operating the stack yourself? Explore [Sayou](https://sayou.io/) and its [offerings](https://sayou.io/pricing), or [contact us](https://sayou.io/Contact) about availability and options.
+
 SemanticKnowledge.NET is for applications that want structured documents, recursive knowledge organization, relational filtering, and semantic search without deploying a full RAG/vector infrastructure stack.
 
 It is especially suited to personal/private wikis, local AI applications, documentation, notes, campaign/game lore, and small-to-medium knowledge stores where the application should be able to say **“store this, organize it, and search it intelligently”** without owning vector plumbing.
@@ -491,4 +495,6 @@ When you need distributed vector shards, enormous ingestion fleets, graph-native
 
 ## License
 
-Apache-2.0.
+**Proprietary source-available**, under the [SemanticKnowledge.NET Source-Available License v1.0](LICENSE). The included free grant is for personal and noncommercial use; commercial use requires an appropriate written license. Ordinary commercial licensing does **not** permit competing hosted documentation/knowledge services or competing Sayou case-management, EHR, vocational rehabilitation, or supported-employment platforms.
+
+For commercial editions and pricing, see [sayou.io/pricing](https://sayou.io/pricing). If the SemanticKnowledge.NET license is not yet listed, [contact Sayou](https://sayou.io/Contact), or visit [sayou.io](https://sayou.io/) and choose **Contact**. Your purchased license, not a changing website page, determines the rights you receive.
