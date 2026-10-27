@@ -23,6 +23,16 @@ foreach ($id in $config.packageIds) {
         if ([string]$metadata.id -ne $id) { throw "Unexpected package id '$($metadata.id)' in $package." }
         if ([string]$metadata.version -ne $Version) { throw "Unexpected package version '$($metadata.version)' in $package." }
         if (-not $metadata.license) { throw "$package is missing license metadata." }
+        $licenseElement = $metadata.license
+        if ([string]$licenseElement.type -ne 'file' -or [string]$licenseElement.InnerText -ne 'LICENSE') {
+            throw "$package must declare the bundled LICENSE file in NuGet metadata."
+        }
+        $licenseFile = Join-Path $temp 'LICENSE'
+        if (-not (Test-Path $licenseFile)) { throw "$package does not contain LICENSE." }
+        $licenseText = Get-Content $licenseFile -Raw
+        if ($licenseText -notmatch 'SemanticKnowledge.NET Source-Available License') {
+            throw "$package contains the wrong license."
+        }
         if (-not $metadata.repository) { throw "$package is missing repository metadata." }
         if ([string]$metadata.readme -ne 'README.md') { throw "$package is missing README package metadata." }
         if ([string]$metadata.icon -ne '128x128_compressed.png') { throw "$package is missing package icon metadata." }
