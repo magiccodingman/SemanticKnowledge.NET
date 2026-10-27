@@ -3,10 +3,10 @@
     <PackageId>SemanticKnowledge.NET</PackageId>
     <Description>Structured semantic knowledge storage, relational filtering, and semantic retrieval for .NET.</Description>
     <PackageTags>semantic-search;knowledge;sqlite;vector;embeddings;ai</PackageTags>
-    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>128x128_compressed.png</PackageIcon>
-    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
@@ -22,6 +22,7 @@
     <PackageReference Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../128x128_compressed.png" Pack="true" PackagePath="/" />
     <InternalsVisibleTo Include="SemanticKnowledge.NET.Tests" />

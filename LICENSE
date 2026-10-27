@@ -1,201 +1,184 @@
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
+SemanticKnowledge.NET Source-Available License
+Version 1.0 — October 27, 2026
 
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+Copyright (c) 2026 Lance Wright. All rights reserved.
 
-   1. Definitions.
+IMPORTANT: This is a source-available license, not an open-source license.
+Read these terms before using, modifying, incorporating, or distributing
+SemanticKnowledge.NET (the "Software").
 
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
+1. PARTIES AND DEFINITIONS
 
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
+"Licensor" means Lance Wright, as copyright holder, or a successor or
+entity expressly authorized by the copyright holder to license the Software.
 
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
+"You" or "Licensee" means the individual or legal entity exercising rights
+under this License.
 
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
+"Software" means the source code and compiled components of
+SemanticKnowledge.NET distributed with this License, including authorized
+modifications of that code. Independently licensed third-party components
+retain their respective licenses.
 
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
+"Personal Noncommercial Use" means an individual's own learning, research,
+experimentation, personal documentation, and hobby projects that are not
+operated for or on behalf of a business, sold, monetized, or provided as a
+paid or revenue-generating service. Merely publishing a noncommercial hobby
+project without charging for it does not make it commercial.
 
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
+"Commercial Use" includes use by or for a business or other organization,
+internal production use for commercial operations, client work, products
+sold or licensed to others, and revenue-generating or monetized services.
+An individual developer earning income from an application is engaged in
+Commercial Use even if the developer is working alone.
 
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
+"Competing Knowledge Offering" means a product or service offered to third
+parties whose primary or material commercial purpose is to provide hosted
+or managed wikis, documentation sites, knowledge-base publishing, or
+general-purpose AI-accessible knowledge infrastructure, including MCP-based
+knowledge/documentation services. A knowledge-search feature that is merely
+incidental to a distinct application does not by itself make that application
+a Competing Knowledge Offering.
 
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
+"Competing Sayou Offering" means a product or service offered to third
+parties that competes with Sayou's case-management, electronic health
+record (EHR), vocational rehabilitation, supported-employment, or related
+human-services operations software. This restriction applies even when
+the Software is used only for an ancillary feature of that competing product.
 
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
+2. FREE PERSONAL LICENSE
 
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
+Subject to this License, Licensor grants an individual a limited,
+non-exclusive, non-transferable, worldwide, royalty-free license to
+inspect, download, reproduce, execute, and privately modify the Software
+solely for Personal Noncommercial Use.
 
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
+You may include the Software in a compiled, noncommercial personal or
+hobby application that you distribute at no charge, provided that you
+retain applicable copyright and license notices, include a copy of this
+License with that application, do not distribute the Software's standalone
+source code or a substitute SDK/library, and comply with Section 4.
 
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
+This grant does not authorize Commercial Use, use on behalf of a business
+or organization, a paid product, or either category of competing offering
+defined above. A business evaluating the Software should obtain written
+evaluation permission or a commercial license before using it.
 
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
+3. COMMERCIAL LICENSES
 
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
+Commercial Use requires a separate written commercial license or order
+confirmation expressly issued by Licensor for SemanticKnowledge.NET.
+Simply viewing the source code, visiting a pricing page, or making a
+payment without receiving the applicable license confirmation does not
+expand the free grant above.
 
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
+Unless an expressly issued commercial license states otherwise, a
+commercial license is intended to cover the licensed individual or
+single legal entity across multiple independently developed projects;
+it is not priced or restricted per application. Authorized customers
+may use, privately modify, and integrate the Software into their own
+non-competing applications, and may distribute compiled object-code
+applications containing the Software to their end users, without
+distributing the Software as a separately reusable SDK or source package.
 
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
+Commercial pricing, available editions, and purchasing information:
+https://sayou.io/pricing
 
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
+If the relevant offering is unavailable or not listed, visit
+https://sayou.io/ and use Contact, or go to https://sayou.io/Contact.
 
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
+Prices and offers displayed online are informational and may change
+for future purchases. They do not amend this License or an existing
+written license grant retroactively.
 
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
+4. RESTRICTED COMPETITIVE USES
 
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
+No license granted by this document or by an ordinary commercial
+purchase permits you to use, integrate, modify, host, sublicense, or
+distribute the Software in or for:
 
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
+(a) any Competing Knowledge Offering; or
+(b) any Competing Sayou Offering.
 
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
+For either restricted use, you must first obtain a separate, express,
+written exception or license negotiated with and signed by Licensor.
+Licensor is not obligated to offer or approve an exception. General
+commercial license fees and ordinary developer/business subscriptions
+do not purchase these restricted rights.
 
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
+This section does not prohibit otherwise authorized private internal
+knowledge management by an organization, or an incidental knowledge
+feature inside an otherwise non-competing commercial application.
 
-   END OF TERMS AND CONDITIONS
+5. OWNERSHIP, SOURCE ACCESS, AND REDISTRIBUTION
 
-   APPENDIX: How to apply the Apache License to your work.
+The Software is licensed, not sold. Licensor and other applicable
+rights holders retain ownership of their respective copyrights and
+other intellectual property. You own your independent application code
+and data, but not the licensed Software.
 
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
+Except for the limited compiled-application distribution permission
+expressly granted above or by your separate commercial license, you may
+not publish, sell, sublicense, redistribute, or provide copies of the
+Software's source code, modified source code, standalone binary libraries,
+or substantially equivalent repackaged SDKs to third parties. Public
+forks or mirrored repositories containing the licensed source are not
+authorized by this License.
 
-   Copyright [yyyy] [name of copyright owner]
+You may permit contractors acting for your licensed entity to access the
+Software privately only as needed for that entity's licensed work and
+subject to equivalent confidentiality, use, and redistribution limits.
+Your entity remains responsible for their compliance.
 
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
+No right to use Licensor's or Sayou's trademarks, names, or logos is
+granted, except accurate attribution required by this License.
 
-       http://www.apache.org/licenses/LICENSE-2.0
+6. CHANGES AND ADDITIONAL LICENSES
 
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
+These terms apply to Software versions distributed under this License.
+Later versions may be offered on different terms; a website update does
+not silently change the license for a version already received.
+
+No provision here revokes, supersedes, or diminishes rights a recipient
+already holds under another valid license independently granted for a
+particular copy or version of the Software.
+
+Third-party libraries and components bundled with or used by the
+Software remain governed by their own applicable licenses.
+
+7. TERMINATION
+
+Rights under this License end if you materially violate its conditions.
+For a non-deliberate, non-competitive breach, the license is reinstated
+if the breach is fully cured within 30 days after written notice from
+Licensor. Deliberate restricted competitive use or intentional
+unauthorized source redistribution is not covered by that automatic
+cure provision. Terms concerning ownership, restricted uses,
+disclaimers, and accrued claims survive termination as applicable.
+
+8. NO WARRANTY; LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS
+PROVIDED "AS IS" AND "AS AVAILABLE," WITHOUT WARRANTIES OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT.
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, LICENSOR AND THE
+SOFTWARE'S COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR INDIRECT,
+INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES,
+OR LOSS OF PROFITS, REVENUE, DATA, OR BUSINESS, ARISING FROM THE
+SOFTWARE OR THIS LICENSE, EVEN IF ADVISED OF THE POSSIBILITY.
+
+Any separately executed commercial agreement may provide different
+warranty, support, liability, or other terms to the extent it expressly
+supersedes this License.
+
+9. QUESTIONS AND PERMISSION REQUESTS
+
+For a commercial license, permission for a restricted application,
+or clarification of the permitted scope, start at https://sayou.io/pricing.
+If unavailable, use the Contact navigation at https://sayou.io/
+(or https://sayou.io/Contact). Written permission must come from
+Licensor or an expressly authorized representative.
+
+END OF SEMANTICKNOWLEDGE.NET SOURCE-AVAILABLE LICENSE v1.0
