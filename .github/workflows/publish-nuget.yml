@@ -61,9 +61,17 @@ jobs:
       - name: Build
         run: dotnet build SemanticKnowledge.NET.slnx --configuration Release --no-restore -p:Version=${{ needs.prepare.outputs.version }}
       - name: Test core
-        run: dotnet test tests/SemanticKnowledge.NET.Tests/SemanticKnowledge.NET.Tests.csproj --configuration Release --no-build -p:Version=${{ needs.prepare.outputs.version }}
+        run: dotnet test tests/SemanticKnowledge.NET.Tests/SemanticKnowledge.NET.Tests.csproj --configuration Release --no-build -p:Version=${{ needs.prepare.outputs.version }} --logger "trx;LogFileName=core.trx" --results-directory artifacts/test-results
       - name: Test SQLite
-        run: dotnet test tests/SemanticKnowledge.NET.Sqlite.Tests/SemanticKnowledge.NET.Sqlite.Tests.csproj --configuration Release --no-build -p:Version=${{ needs.prepare.outputs.version }}
+        if: success() || failure()
+        run: dotnet test tests/SemanticKnowledge.NET.Sqlite.Tests/SemanticKnowledge.NET.Sqlite.Tests.csproj --configuration Release --no-build -p:Version=${{ needs.prepare.outputs.version }} --logger "trx;LogFileName=sqlite.trx" --results-directory artifacts/test-results
+      - name: Upload test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tests-${{ matrix.os }}
+          path: artifacts/test-results/*.trx
+          if-no-files-found: ignore
 
   aot:
     needs: prepare
@@ -86,6 +94,15 @@ jobs:
           dotnet-version: 10.0.x
       - name: Publish AOT smoke
         run: dotnet publish tests/SemanticKnowledge.AotSmoke/SemanticKnowledge.AotSmoke.csproj --configuration Release --runtime ${{ matrix.rid }} -p:PublishAot=true --output artifacts/aot
+      - name: Upload AOT build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aot-${{ matrix.rid }}
+          path: |
+            artifacts/aot
+            **/obj/**/linker*.rsp
+          if-no-files-found: ignore
 
   publish:
     needs: [prepare, validate, aot]
