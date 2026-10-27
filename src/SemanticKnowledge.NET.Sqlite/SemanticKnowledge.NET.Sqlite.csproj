@@ -3,7 +3,7 @@
     <PackageId>SemanticKnowledge.NET.Sqlite</PackageId>
     <Description>SQLite/sqlite-vec storage provider for SemanticKnowledge.NET.</Description>
     <PackageTags>semantic-search;knowledge;sqlite;sqlite-vec;vector</PackageTags>
-    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile><PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>128x128_compressed.png</PackageIcon>
     <IsPackable>true</IsPackable>
@@ -16,7 +16,7 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" /><None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../128x128_compressed.png" Pack="true" PackagePath="/" />
   </ItemGroup>
 </Project>
