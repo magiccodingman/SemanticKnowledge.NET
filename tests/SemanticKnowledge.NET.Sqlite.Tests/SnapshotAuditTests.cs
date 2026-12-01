@@ -64,6 +64,73 @@ public sealed class SnapshotAuditTests
         Assert.Equal(0L, await command.ExecuteScalarAsync(ct));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Independent_writer_can_delete_or_move_an_external_document_during_staging(bool move)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var kbId = fixture.Kb.Id;
+        var sourceId = fixture.Collection.Id;
+        var schemaId = fixture.Schema.Id;
+        var destination = await fixture.Store.GetOrCreateCollectionAsync(kbId, "Destination", cancellationToken: ct);
+        await fixture.Sync.SyncCollectionSnapshotAsync(kbId, sourceId, schemaId, "first",
+            Pages(Page("a", "previousmarker")), cancellationToken: ct);
+        var original = Assert.Single(await fixture.Storage.GetDocumentsAsync(kbId, ct));
+
+        var services = new ServiceCollection();
+        services.AddSemanticKnowledge(options => options.LexicalOnly = true).UseSqlite(fixture.Path);
+        await using var writerProvider = services.BuildServiceProvider();
+        var writer = writerProvider.GetRequiredService<ISemanticKnowledgeStore>();
+        await writer.InitializeAsync(ct);
+
+        async IAsyncEnumerable<ExternalKnowledgeDocumentInput> Incoming()
+        {
+            // The synchronizer requests the next item after preparing this staging row.
+            yield return Page("a", "stagedmarker");
+            if (move)
+            {
+                await writer.UpsertDocumentAsync(new KnowledgeDocumentInput
+                {
+                    Id = original.Id,
+                    ExternalId = original.ExternalId,
+                    KnowledgeBaseId = kbId,
+                    CollectionId = destination.Id,
+                    SchemaId = schemaId,
+                    Title = "movedmarker"
+                }, ct);
+            }
+            else
+            {
+                await writer.DeleteDocumentAsync(original.Id, ct);
+            }
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            fixture.Sync.SyncCollectionSnapshotAsync(kbId, sourceId, schemaId, "second", Incoming(), cancellationToken: ct));
+        Assert.Contains("changed after snapshot staging began", error.Message, StringComparison.Ordinal);
+
+        var state = await fixture.Sync.GetCollectionSnapshotStateAsync(sourceId, ct);
+        Assert.Equal("first", state!.SourceRevision);
+        Assert.Null(state.StagingSnapshotId);
+        var current = await fixture.Store.GetDocumentAsync(original.Id, ct);
+        if (move)
+        {
+            Assert.NotNull(current);
+            Assert.Equal(destination.Id, current.CollectionId);
+            var hits = await fixture.Store.SearchAsync(KnowledgeSearchQuery.Create(kbId, "movedmarker").Lexical(), ct);
+            Assert.Equal(original.Id, Assert.Single(hits).DocumentId);
+        }
+        else
+        {
+            Assert.Null(current);
+        }
+
+        foreach (var marker in new[] { "previousmarker", "stagedmarker" })
+            Assert.Empty(await fixture.Store.SearchAsync(KnowledgeSearchQuery.Create(kbId, marker).Lexical(), ct));
+    }
+
     [Fact]
     public async Task Snapshot_publication_spans_multiple_payload_pages_and_preserves_exact_values()
     {
