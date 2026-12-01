@@ -178,18 +178,18 @@ internal sealed class SemanticKnowledgeStore(
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        await ResetStorageAsync(cancellationToken).ConfigureAwait(false);
-        _capabilities = null; _embeddingInfo = null;
+        try { await ResetStorageAsync(cancellationToken).ConfigureAwait(false); }
+        finally { _capabilities = null; _embeddingInfo = null; embeddingReuse.Clear(); }
     }
 
     private async Task ResetStorageAsync(CancellationToken cancellationToken)
     {
-        if (storage is not IKnowledgeAtomicResetStorage)
-        {
-            foreach (var resetter in _snapshotResetters)
+        var ownsBuiltInState = storage is IKnowledgeAtomicResetStorage;
+        foreach (var resetter in _snapshotResetters)
+            if (!ownsBuiltInState || resetter is not IKnowledgeTransactionalSnapshotResetter)
                 await resetter.ResetAsync(cancellationToken).ConfigureAwait(false);
-            if (_advancedSearch is not null) await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
-        }
+        if (_advancedSearch is not null && (!ownsBuiltInState || _advancedSearch is not IKnowledgeTransactionalLexicalProvider))
+            await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
         await storage.ResetAsync(cancellationToken).ConfigureAwait(false);
         embeddingReuse.Clear();
     }
@@ -253,12 +253,9 @@ internal sealed class SemanticKnowledgeStore(
         if (_advancedSearch.LexicalSearchAvailable && requiresRebuild)
         {
             foreach (var collection in await storage.GetCollectionsAsync(null, cancellationToken).ConfigureAwait(false))
-                await _advancedSearch.UpsertSourcesAsync(collection.Id, SemanticEntityKind.Collection, BuildCollectionLexicalSources(collection), cancellationToken).ConfigureAwait(false);
+                await ReplayCollectionLexicalAsync(collection, cancellationToken).ConfigureAwait(false);
             foreach (var document in await storage.GetDocumentsAsync(null, cancellationToken).ConfigureAwait(false))
-            {
-                var schema = await storage.GetSchemaAsync(document.SchemaId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Stored document {document.Id} references missing schema {document.SchemaId}.");
-                await _advancedSearch.UpsertSourcesAsync(document.Id, SemanticEntityKind.Document, BuildDocumentLexicalSources(document, schema), cancellationToken).ConfigureAwait(false);
-            }
+                await ReplayDocumentLexicalAsync(document, cancellationToken).ConfigureAwait(false);
         }
         if (_advancedSearch.LexicalSearchAvailable && requiresRebuild && _advancedSearch is IKnowledgeLexicalIndexLifecycle lifecycle)
             await lifecycle.CompleteRebuildAsync(cancellationToken).ConfigureAwait(false);
@@ -267,6 +264,49 @@ internal sealed class SemanticKnowledgeStore(
             LexicalSearchSupported = _advancedSearch.LexicalSearchAvailable,
             LexicalSearchProvider = _advancedSearch.LexicalSearchAvailable ? _advancedSearch.ProviderName : null
         };
+    }
+
+    private async Task ReplayDocumentLexicalAsync(KnowledgeDocumentRecord original, CancellationToken cancellationToken)
+    {
+        KnowledgeDocumentRecord? current = original;
+        for (var attempt = 0; current is not null && attempt < 5; attempt++)
+        {
+            var schema = await storage.GetSchemaAsync(current.SchemaId, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Stored document {current.Id} references missing schema {current.SchemaId}.");
+            var sources = BuildDocumentLexicalSources(current, schema);
+            if (storage is IKnowledgeAtomicLexicalRebuildStorage atomic && _advancedSearch is IKnowledgeTransactionalLexicalProvider)
+            {
+                if (await atomic.TryReplaceDocumentLexicalAsync(current, sources, cancellationToken).ConfigureAwait(false)) return;
+                current = await storage.GetDocumentAsync(original.Id, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await _advancedSearch!.UpsertSourcesAsync(current.Id, SemanticEntityKind.Document, sources, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+        if (current is not null) throw new InvalidOperationException("A document kept changing during lexical replay. Retry initialization after writes settle.");
+    }
+
+    private async Task ReplayCollectionLexicalAsync(KnowledgeCollectionRecord original, CancellationToken cancellationToken)
+    {
+        KnowledgeCollectionRecord? current = original;
+        for (var attempt = 0; current is not null && attempt < 5; attempt++)
+        {
+            var sources = BuildCollectionLexicalSources(current);
+            if (storage is IKnowledgeAtomicLexicalRebuildStorage atomic && _advancedSearch is IKnowledgeTransactionalLexicalProvider)
+            {
+                if (await atomic.TryReplaceCollectionLexicalAsync(current, sources, cancellationToken).ConfigureAwait(false)) return;
+                current = (await storage.GetCollectionsAsync(original.KnowledgeBaseId, cancellationToken).ConfigureAwait(false))
+                    .FirstOrDefault(collection => collection.Id == original.Id);
+            }
+            else
+            {
+                await _advancedSearch!.UpsertSourcesAsync(current.Id, SemanticEntityKind.Collection, sources, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+        if (current is not null) throw new InvalidOperationException("A collection kept changing during lexical replay. Retry initialization after writes settle.");
     }
 
     private async Task<KnowledgeProviderCapabilities> EnsureEmbeddingGenerationAsync(KnowledgeProviderCapabilities capabilities, CancellationToken cancellationToken)

@@ -8,7 +8,7 @@ namespace SemanticKnowledge.PostgreSql;
 internal sealed class PostgreSqlKnowledgeStorageProvider(
     SemanticKnowledgePostgreSqlOptions options,
     NpgsqlDataSource dataSource,
-    PgVectorSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage
+    PgVectorSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage, IKnowledgeAtomicLexicalRebuildStorage
 {
     private const int EngineVersion = 1;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -70,6 +70,8 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
                     _pendingVectorTable = table; _writeVectorTable = table; _writeStorageKind = requestedStorage; rebuild = true;
                 }
             }
+            foreach (var table in new[] { _activeVectorTable, _writeVectorTable }.OfType<string>().Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal))
+                await EnsureVectorMaintenanceIndexAsync(connection, table, cancellationToken).ConfigureAwait(false);
             return new KnowledgeProviderCapabilities { Provider = "PostgreSQL/pgvector", MaxDimensions = int.MaxValue, PhysicalVectorStorage = requestedStorage == PgVectorStorageKind.HalfVector ? "halfvec" : "vector", ExactVectorSearch = true, ApproximateVectorSearch = true, NativeAotSupported = true, RequiresEmbeddingRebuild = rebuild };
         }
         finally { _gate.Release(); }
@@ -174,8 +176,10 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
     private async Task UpsertDocumentCoreAsync(KnowledgeDocumentRecord document, IReadOnlyList<SemanticSourceRecord> semanticSources, IReadOnlyList<LexicalSourceRecord>? lexicalSources, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (NpgsqlTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
-        await using (var command = new NpgsqlCommand($"INSERT INTO {Q("sk_documents")}(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES(@id,@external,@kb,@collection,@schema,@title,@description,@hash) ON CONFLICT(id) DO UPDATE SET external_id=EXCLUDED.external_id,knowledge_base_id=EXCLUDED.knowledge_base_id,collection_id=EXCLUDED.collection_id,schema_id=EXCLUDED.schema_id,title=EXCLUDED.title,description=EXCLUDED.description,source_hash=EXCLUDED.source_hash", connection, transaction)) { command.Parameters.AddWithValue("id", document.Id); command.Parameters.AddWithValue("external", (object?)document.ExternalId ?? DBNull.Value); command.Parameters.AddWithValue("kb", document.KnowledgeBaseId); command.Parameters.AddWithValue("collection", document.CollectionId); command.Parameters.AddWithValue("schema", document.SchemaId); command.Parameters.AddWithValue("title", document.Title); command.Parameters.AddWithValue("description", document.Description); command.Parameters.AddWithValue("hash", (object?)document.SourceHash ?? DBNull.Value); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
+        var previousCollection = await LockDocumentScopeAsync(connection, (NpgsqlTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
+        await using (var command = new NpgsqlCommand(previousCollection is null
+            ? $"INSERT INTO {Q("sk_documents")}(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES(@id,@external,@kb,@collection,@schema,@title,@description,@hash)"
+            : $"UPDATE {Q("sk_documents")} SET external_id=@external,knowledge_base_id=@kb,collection_id=@collection,schema_id=@schema,title=@title,description=@description,source_hash=@hash WHERE id=@id", connection, transaction)) { command.Parameters.AddWithValue("id", document.Id); command.Parameters.AddWithValue("external", (object?)document.ExternalId ?? DBNull.Value); command.Parameters.AddWithValue("kb", document.KnowledgeBaseId); command.Parameters.AddWithValue("collection", document.CollectionId); command.Parameters.AddWithValue("schema", document.SchemaId); command.Parameters.AddWithValue("title", document.Title); command.Parameters.AddWithValue("description", document.Description); command.Parameters.AddWithValue("hash", (object?)document.SourceHash ?? DBNull.Value); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
         await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_tags")} WHERE document_id=@id", cancellationToken, ("id", document.Id)).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_values")} WHERE document_id=@id", cancellationToken, ("id", document.Id)).ConfigureAwait(false);
         foreach (var tag in document.Tags) await ExecuteAsync(connection, transaction, $"INSERT INTO {Q("sk_document_tags")}(document_id,tag) VALUES(@id,@tag)", cancellationToken, ("id", document.Id), ("tag", tag)).ConfigureAwait(false);
         foreach (var pair in document.Values) await InsertValueAsync(connection, transaction, document.Id, pair.Key, pair.Value, cancellationToken).ConfigureAwait(false);
@@ -194,6 +198,26 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsAsync(Guid? knowledgeBaseId = null, CancellationToken cancellationToken = default)
         => ReadDocumentsInScopeAsync(knowledgeBaseId, null, cancellationToken);
+
+    public async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetSynchronizationDocumentsAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+    {
+        if (knowledgeBaseId == Guid.Empty || collectionId == Guid.Empty) throw new ArgumentException("KnowledgeBase and Collection IDs are required.");
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand($"SELECT id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM {Q("sk_documents")} WHERE knowledge_base_id=@kb AND collection_id=@collection ORDER BY id", connection);
+        command.Parameters.AddWithValue("@kb", knowledgeBaseId);
+        command.Parameters.AddWithValue("@collection", collectionId);
+        var documents = new List<KnowledgeDocumentRecord>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            documents.Add(new KnowledgeDocumentRecord
+            {
+                Id = reader.GetGuid(0), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1),
+                KnowledgeBaseId = reader.GetGuid(2), CollectionId = reader.GetGuid(3), SchemaId = reader.GetGuid(4),
+                Title = reader.GetString(5), Description = reader.GetString(6),
+                SourceHash = reader.IsDBNull(7) ? null : reader.GetString(7)
+            });
+        return documents;
+    }
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
     {
@@ -234,7 +258,7 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
         var compiled = PostgreSqlFilterCompiler.Compile(request.Filter); var scope = BuildScopeSql(collectionIds, request.IncludeDescendants, out var scopeParameters);
         var where = $"item_kind='document' AND knowledge_base_id=@sk_kb AND item_id IN (SELECT d.id FROM sk_documents d WHERE d.knowledge_base_id=@sk_kb AND ({compiled.Sql}){scope})";
         var search = await semanticSearch.SearchAsync<Guid>(connection, query, CandidateQuery(table, where, _activeStorageKind), new DatabaseSemanticSearchOptions { Top = request.Top, CandidateCount = request.CandidateCount }, command => { command.Parameters.AddWithValue("sk_kb", request.KnowledgeBaseId); foreach (var p in compiled.Parameters) command.Parameters.Add(Clone(p)); foreach (var p in scopeParameters) command.Parameters.Add(Clone(p)); }, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var hits = new List<KnowledgeSearchHit>(); foreach (var result in search.Results) { var document = await ReadDocumentAsync(connection, result.Item, cancellationToken).ConfigureAwait(false); if (document is null) continue; var matches = result.Fields.SelectMany(field => field.Matches.Select(match => new KnowledgeMatchedChunk { FieldKey = field.Name, RawSimilarity = match.RawSimilarity, AdjustedSimilarity = match.AdjustedSimilarity, TokenCount = match.Embedding.Source.TokenCount, CharacterRange = match.Embedding.Source.CharacterRange, Text = request.Include == KnowledgeResultInclude.MetadataOnly ? null : match.Embedding.Text })).ToArray(); hits.Add(new KnowledgeSearchHit { DocumentId = document.Id, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Score = result.Score, Title = document.Title, Description = document.Description, Tags = document.Tags, Matches = matches, Scoring = result.Scoring }); }
+        var hits = new List<KnowledgeSearchHit>(); foreach (var result in search.Results) { var document = await ReadDocumentAsync(connection, result.Item, cancellationToken, includeValues: false).ConfigureAwait(false); if (document is null || document.KnowledgeBaseId != request.KnowledgeBaseId || (collectionIds.Length > 0 && !request.IncludeDescendants && !collectionIds.Contains(document.CollectionId))) continue; var matches = result.Fields.SelectMany(field => field.Matches.Select(match => new KnowledgeMatchedChunk { FieldKey = field.Name, RawSimilarity = match.RawSimilarity, AdjustedSimilarity = match.AdjustedSimilarity, TokenCount = match.Embedding.Source.TokenCount, CharacterRange = match.Embedding.Source.CharacterRange, Text = request.Include == KnowledgeResultInclude.MetadataOnly ? null : match.Embedding.Text })).ToArray(); hits.Add(new KnowledgeSearchHit { DocumentId = document.Id, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Score = result.Score, Title = document.Title, Description = document.Description, Tags = document.Tags, Matches = matches, Scoring = result.Scoring }); }
         return hits;
     }
 
@@ -245,9 +269,94 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
         => DeleteDocumentCoreAsync(documentId, true, cancellationToken);
 
     private async Task DeleteDocumentCoreAsync(Guid documentId, bool includeLexical, CancellationToken cancellationToken) { await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (NpgsqlTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false); await DeleteSemanticRowsAsync(connection, transaction, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_documents")} WHERE id=@id", cancellationToken, ("id", documentId)).ConfigureAwait(false); if (includeLexical)
+        if (await LockDocumentScopeAsync(connection, (NpgsqlTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false) is null) return; await DeleteSemanticRowsAsync(connection, transaction, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_documents")} WHERE id=@id", cancellationToken, ("id", documentId)).ConfigureAwait(false); if (includeLexical)
             await PostgreSqlAdvancedKnowledgeSearchProvider.DeleteSourcesInTransactionAsync(connection, (NpgsqlTransaction)transaction, options.Schema, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false); }
+
+
+    public async Task<bool> TryReplaceDocumentLexicalAsync(KnowledgeDocumentRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (NpgsqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.CollectionId, expected.KnowledgeBaseId, false, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadDocumentCoreAsync(connection, transaction, expected.Id, cancellationToken, includeValues: true).ConfigureAwait(false);
+        if (current is null || !SameCanonicalDocument(current, expected))
+            return false;
+        await PostgreSqlAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, expected.Id, SemanticEntityKind.Document, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> TryReplaceCollectionLexicalAsync(KnowledgeCollectionRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (NpgsqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.Id, expected.KnowledgeBaseId, true, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadCollectionCoreAsync(connection, transaction, expected.Id, cancellationToken).ConfigureAwait(false);
+        if (current is null || current.KnowledgeBaseId != expected.KnowledgeBaseId ||
+            current.ParentCollectionId != expected.ParentCollectionId || current.DefaultSchemaId != expected.DefaultSchemaId ||
+            current.ExternalId != expected.ExternalId || current.Title != expected.Title || current.Description != expected.Description ||
+            !new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags))
+            return false;
+        await PostgreSqlAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, expected.Id, SemanticEntityKind.Collection, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> TryLockCollectionForLexicalReplayAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid collectionId, Guid knowledgeBaseId, bool lockKnowledgeBase, CancellationToken cancellationToken)
+    {
+        // Catalog changes lock KnowledgeBase then Collection; documents and snapshot publication only require Collection.
+        if (lockKnowledgeBase)
+        {
+            await using var knowledgeBase = new NpgsqlCommand($"SELECT id FROM {Q("sk_knowledge_bases")} WHERE id=@id FOR UPDATE", connection, transaction);
+            knowledgeBase.Parameters.AddWithValue("@id", knowledgeBaseId);
+            if (await knowledgeBase.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null or DBNull)
+                return false;
+        }
+        await using var collection = new NpgsqlCommand($"SELECT knowledge_base_id FROM {Q("sk_collections")} WHERE id=@id FOR UPDATE", connection, transaction);
+        collection.Parameters.AddWithValue("@id", collectionId);
+        var owner = await collection.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return owner is not null and not DBNull && (Guid)owner == knowledgeBaseId;
+    }
+
+    private async Task<KnowledgeCollectionRecord?> ReadCollectionCoreAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid collectionId, CancellationToken cancellationToken)
+    {
+        KnowledgeCollectionRecord current;
+        await using var command = new NpgsqlCommand($"SELECT knowledge_base_id,parent_collection_id,default_schema_id,external_id,title,description FROM {Q("sk_collections")} WHERE id=@id", connection, transaction);
+        command.Parameters.AddWithValue("@id", collectionId);
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            current = new KnowledgeCollectionRecord
+            {
+                Id = collectionId, KnowledgeBaseId = reader.GetGuid(0),
+                ParentCollectionId = reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                DefaultSchemaId = reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                ExternalId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                Title = reader.GetString(4), Description = reader.GetString(5)
+            };
+        }
+        var tags = new List<string>();
+        await using var tagCommand = new NpgsqlCommand($"SELECT tag FROM {Q("sk_collection_tags")} WHERE collection_id=@id ORDER BY tag", connection, transaction);
+        tagCommand.Parameters.AddWithValue("@id", collectionId);
+        await using (var reader = await tagCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) tags.Add(reader.GetString(0));
+        return current with { Tags = tags };
+    }
+
+    private static bool SameCanonicalDocument(KnowledgeDocumentRecord current, KnowledgeDocumentRecord expected)
+        => current.KnowledgeBaseId == expected.KnowledgeBaseId && current.CollectionId == expected.CollectionId &&
+           current.SchemaId == expected.SchemaId && current.ExternalId == expected.ExternalId &&
+           current.SourceHash == expected.SourceHash && current.Title == expected.Title && current.Description == expected.Description &&
+           new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags) &&
+           current.Values.Count == expected.Values.Count &&
+           expected.Values.All(pair => current.Values.TryGetValue(pair.Key, out var value) && value == pair.Value);
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
@@ -315,6 +424,13 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
             """, connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task EnsureVectorMaintenanceIndexAsync(NpgsqlConnection connection, string table, CancellationToken cancellationToken)
+    {
+        // B-tree maintenance key; embedding similarity still uses the provider's configured exact/ANN path.
+        await using var command = new NpgsqlCommand($"CREATE INDEX IF NOT EXISTS {QI(table + "_item")} ON {Q(table)}(item_id,item_kind)", connection);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task CreateVectorTableAsync(NpgsqlConnection connection, string table, int dimensions, PgVectorStorageKind storage, CancellationToken cancellationToken) { var type = storage == PgVectorStorageKind.HalfVector ? $"halfvec({dimensions})" : $"vector({dimensions})"; await using var command = new NpgsqlCommand($"CREATE TABLE {Q(table)}(item_id uuid NOT NULL,item_kind text NOT NULL,field_name text NOT NULL,fingerprint text NOT NULL,knowledge_base_id uuid NOT NULL,collection_id uuid NOT NULL,embedding {type} NOT NULL,record_json text NOT NULL,field_weight real NOT NULL)", connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
 
     private async Task InsertSemanticSourceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, SemanticSourceRecord source, CancellationToken cancellationToken)
@@ -330,19 +446,27 @@ internal sealed class PostgreSqlKnowledgeStorageProvider(
     private async Task<KnowledgeDocumentRecord?> ReadDocumentAsync(NpgsqlConnection connection, Guid id, CancellationToken cancellationToken, bool includeValues = true)
     {
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken).ConfigureAwait(false);
+        return await ReadDocumentCoreAsync(connection, transaction, id, cancellationToken, includeValues).ConfigureAwait(false);
+    }
+
+    private async Task<KnowledgeDocumentRecord?> ReadDocumentCoreAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, CancellationToken cancellationToken, bool includeValues)
+    {
         string? external, hash; Guid kb, collection, schema; string title, description; await using (var command = new NpgsqlCommand($"SELECT external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM {Q("sk_documents")} WHERE id=@id", connection, transaction)) { command.Parameters.AddWithValue("id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null; external = reader.IsDBNull(0) ? null : reader.GetString(0); kb = reader.GetGuid(1); collection = reader.GetGuid(2); schema = reader.GetGuid(3); title = reader.GetString(4); description = reader.GetString(5); hash = reader.IsDBNull(6) ? null : reader.GetString(6); }
         var tags = new List<string>(); await using (var command = new NpgsqlCommand($"SELECT tag FROM {Q("sk_document_tags")} WHERE document_id=@id ORDER BY tag", connection, transaction)) { command.Parameters.AddWithValue("id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) tags.Add(reader.GetString(0)); }
         var values = new Dictionary<string, KnowledgeValue>(StringComparer.OrdinalIgnoreCase); if (includeValues) await using (var command = new NpgsqlCommand($"SELECT field_key,value_type,text_value,int_value,decimal_value,bool_value,datetime_value,guid_value FROM {Q("sk_document_values")} WHERE document_id=@id", connection, transaction)) { command.Parameters.AddWithValue("id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) values[reader.GetString(0)] = ReadValue(reader); }
         return new KnowledgeDocumentRecord { Id = id, ExternalId = external, KnowledgeBaseId = kb, CollectionId = collection, SchemaId = schema, Title = title, Description = description, Tags = tags, Values = values, SourceHash = hash };
     }
-    private static KnowledgeValue ReadValue(NpgsqlDataReader reader) => (KnowledgeFieldType)reader.GetInt32(1) switch { KnowledgeFieldType.Text => KnowledgeValue.From(reader.IsDBNull(2) ? null : reader.GetString(2)), KnowledgeFieldType.Int64 => KnowledgeValue.From(reader.GetInt64(3)), KnowledgeFieldType.Decimal => KnowledgeValue.From(reader.GetDecimal(4)), KnowledgeFieldType.Boolean => KnowledgeValue.From(reader.GetBoolean(5)), KnowledgeFieldType.DateTimeOffset => KnowledgeValue.From(reader.GetFieldValue<DateTimeOffset>(6)), KnowledgeFieldType.Guid => KnowledgeValue.From(reader.GetGuid(7)), var type => throw new InvalidOperationException($"Unsupported stored value type {type}.") };
+    private static KnowledgeValue ReadValue(NpgsqlDataReader reader) => (KnowledgeFieldType)reader.GetInt32(1) switch { KnowledgeFieldType.Text => KnowledgeValue.From(reader.IsDBNull(2) ? null : reader.GetString(2)), KnowledgeFieldType.Int64 => reader.IsDBNull(3) ? new KnowledgeValue { Type = KnowledgeFieldType.Int64 } : KnowledgeValue.From(reader.GetInt64(3)), KnowledgeFieldType.Decimal => reader.IsDBNull(4) ? new KnowledgeValue { Type = KnowledgeFieldType.Decimal } : KnowledgeValue.From(reader.GetDecimal(4)), KnowledgeFieldType.Boolean => reader.IsDBNull(5) ? new KnowledgeValue { Type = KnowledgeFieldType.Boolean } : KnowledgeValue.From(reader.GetBoolean(5)), KnowledgeFieldType.DateTimeOffset => reader.IsDBNull(6) ? new KnowledgeValue { Type = KnowledgeFieldType.DateTimeOffset } : KnowledgeValue.From(reader.GetFieldValue<DateTimeOffset>(6)), KnowledgeFieldType.Guid => reader.IsDBNull(7) ? new KnowledgeValue { Type = KnowledgeFieldType.Guid } : KnowledgeValue.From(reader.GetGuid(7)), var type => throw new InvalidOperationException($"Unsupported stored value type {type}.") };
 
     private PgVectorCandidateQuery CandidateQuery(string table, string where, PgVectorStorageKind storage) => new() { Table = Qualified(table), ItemKeyColumn = "item_id", FieldNameColumn = "field_name", FingerprintColumn = "fingerprint", VectorColumn = "embedding", RecordJsonColumn = "record_json", FieldWeightColumn = "field_weight", AdditionalWhereSql = where, StorageKind = storage, SearchMode = PgVectorSearchMode.Exact };
     private static string BuildScopeSql(IReadOnlyList<Guid> collections, bool descendants, out IReadOnlyList<NpgsqlParameter> parameters) { var ps = new List<NpgsqlParameter>(); parameters = ps; if (collections.Count == 0) return string.Empty; var names = new List<string>(); for (var i = 0; i < collections.Count; i++) { var name = $"sk_c{i}"; names.Add("@" + name); ps.Add(new NpgsqlParameter(name, collections[i])); } if (!descendants) return $" AND d.collection_id IN ({string.Join(',', names)})"; var seeds = string.Join(" UNION ", names.Select(name => $"SELECT {name}::uuid")); return $" AND d.collection_id IN (WITH RECURSIVE sk_scope(id) AS ({seeds} UNION SELECT c.id FROM sk_collections c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT id FROM sk_scope)"; }
     private static NpgsqlParameter Clone(NpgsqlParameter p) => new(p.ParameterName, p.Value);
 
     private async Task<KnowledgeBaseRecord?> FindKnowledgeBaseAsync(NpgsqlConnection connection, string title, string? externalId, CancellationToken cancellationToken, NpgsqlTransaction? transaction = null) { await using var command = new NpgsqlCommand(externalId is null ? $"SELECT id,external_id,title,description FROM {Q("sk_knowledge_bases")} WHERE title=@title LIMIT 1" : $"SELECT id,external_id,title,description FROM {Q("sk_knowledge_bases")} WHERE external_id=@external LIMIT 1", connection, transaction); command.Parameters.AddWithValue("title", title.Trim()); command.Parameters.AddWithValue("external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeBaseRecord { Id = reader.GetGuid(0), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1), Title = reader.GetString(2), Description = reader.GetString(3) } : null; }
-    private async Task<KnowledgeCollectionRecord?> FindCollectionAsync(NpgsqlConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, NpgsqlTransaction? transaction = null) { await using var command = new NpgsqlCommand(externalId is null ? $"SELECT id,default_schema_id,external_id,title,description,parent_collection_id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND title=@title AND ((@parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=@parent) LIMIT 1" : $"SELECT id,default_schema_id,external_id,title,description,parent_collection_id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND external_id=@external LIMIT 1", connection, transaction); command.Parameters.AddWithValue("kb", kb); command.Parameters.AddWithValue("title", title.Trim()); command.Parameters.Add(new NpgsqlParameter("parent", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)parent ?? DBNull.Value }); command.Parameters.AddWithValue("external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeCollectionRecord { Id = reader.GetGuid(0), KnowledgeBaseId = kb, ParentCollectionId = reader.IsDBNull(5) ? null : reader.GetGuid(5), DefaultSchemaId = reader.IsDBNull(1) ? null : reader.GetGuid(1), ExternalId = reader.IsDBNull(2) ? null : reader.GetString(2), Title = reader.GetString(3), Description = reader.GetString(4) } : null; }
+    private async Task<KnowledgeCollectionRecord?> FindCollectionAsync(NpgsqlConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, NpgsqlTransaction transaction) { await using var command = new NpgsqlCommand(externalId is null ? $"SELECT id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND title=@title AND ((@parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=@parent) LIMIT 1" : $"SELECT id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND external_id=@external LIMIT 1", connection, transaction); command.Parameters.AddWithValue("kb", kb); command.Parameters.AddWithValue("title", title.Trim()); command.Parameters.Add(new NpgsqlParameter("parent", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)parent ?? DBNull.Value }); command.Parameters.AddWithValue("external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var collectionId = reader.GetGuid(0);
+        await reader.DisposeAsync().ConfigureAwait(false);
+        return await ReadCollectionCoreAsync(connection, transaction, collectionId, cancellationToken).ConfigureAwait(false); }
     private async Task<IReadOnlyList<string>> ReadCollectionTagsAsync(NpgsqlConnection connection, Guid id, CancellationToken cancellationToken) { var result = new List<string>(); await using var command = new NpgsqlCommand($"SELECT tag FROM {Q("sk_collection_tags")} WHERE collection_id=@id ORDER BY tag", connection); command.Parameters.AddWithValue("id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) result.Add(reader.GetString(0)); return result; }
 
     private async Task<StoreMetadata?> ReadMetadataAsync(NpgsqlConnection connection, CancellationToken cancellationToken) { await using var command = new NpgsqlCommand($"SELECT database_version,active_vector_table,active_fingerprint,active_dimensions,active_storage_kind,pending_vector_table FROM {Q("sk_store_metadata")} WHERE singleton=1", connection); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null; return new StoreMetadata(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), (PgVectorStorageKind)reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5)); }

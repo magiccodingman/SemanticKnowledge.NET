@@ -71,6 +71,105 @@ public sealed class StorageAuditRegressionTests
         await verify.ExecuteNonQueryAsync(ct);
     }
 
+
+    [Fact]
+    public async Task External_identity_migration_preserves_duplicate_and_overlong_legacy_rows_until_explicit_repair()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var connectionString = Environment.GetEnvironmentVariable("SEMANTIC_KNOWLEDGE_SQLSERVER");
+        Assert.False(string.IsNullOrWhiteSpace(connectionString));
+        var schemaName = $"SKIdentityAudit_{Guid.NewGuid():N}";
+        var services = new ServiceCollection();
+        services.AddSemanticKnowledge(options => { options.Embeddings.OutputDimensions = 4; options.Embeddings.Storage = VectorStoragePreference.MaximumPrecision; })
+            .UseSqlServer(options => { options.ConnectionString = connectionString!; options.Schema = schemaName; });
+        services.AddSingleton<IKnowledgeEmbeddingProvider, StorageEmbeddingProvider>();
+        var duplicateCollectionId = Guid.NewGuid(); var duplicateDocumentId = Guid.NewGuid();
+        KnowledgeBaseRecord kb = null!; KnowledgeCollectionRecord collection = null!; KnowledgeDocumentInput input = null!;
+        Guid documentId = default;
+        try
+        {
+            await using (var initial = services.BuildServiceProvider())
+            {
+                var store = initial.GetRequiredService<ISemanticKnowledgeStore>();
+                kb = await store.GetOrCreateKnowledgeBaseAsync("identity audit", externalId: "kb-key", cancellationToken: ct);
+                collection = await store.GetOrCreateCollectionAsync(kb.Id, "documents", externalId: "collection-key", cancellationToken: ct);
+                var schema = new KnowledgeSchemaBuilder("identity").SetSemanticWeight("title", 100).SetSemanticWeight("description", 0).SetSemanticWeight("tags", 0).Build();
+                await store.EnsureSchemaAsync(schema, ct);
+                input = new KnowledgeDocumentInput { KnowledgeBaseId = kb.Id, CollectionId = collection.Id, SchemaId = schema.Id, Title = "identity document", ExternalId = "document-key" };
+                documentId = await store.UpsertDocumentAsync(input, ct);
+            }
+            await using (var legacy = new SqlConnection(connectionString))
+            {
+                await legacy.OpenAsync(ct);
+                await using var duplicate = new SqlCommand($"""
+                    DROP INDEX ux_sk_mssql_collections_external ON [{schemaName}].[sk_collections];
+                    DROP INDEX ux_sk_mssql_documents_external ON [{schemaName}].[sk_documents];
+                    INSERT INTO [{schemaName}].[sk_collections](id,knowledge_base_id,parent_collection_id,default_schema_id,external_id,title,description)
+                        SELECT @collection,knowledge_base_id,parent_collection_id,default_schema_id,external_id,title,description FROM [{schemaName}].[sk_collections] WHERE id=@originalCollection;
+                    INSERT INTO [{schemaName}].[sk_documents](id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash)
+                        SELECT @document,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM [{schemaName}].[sk_documents] WHERE id=@originalDocument;
+                    """, legacy);
+                duplicate.Parameters.AddWithValue("@collection", duplicateCollectionId); duplicate.Parameters.AddWithValue("@document", duplicateDocumentId);
+                duplicate.Parameters.AddWithValue("@originalCollection", collection.Id); duplicate.Parameters.AddWithValue("@originalDocument", documentId);
+                await duplicate.ExecuteNonQueryAsync(ct);
+            }
+            await using (var rejected = services.BuildServiceProvider())
+            {
+                var error = await Assert.ThrowsAsync<InvalidDataException>(() => rejected.GetRequiredService<ISemanticKnowledgeStore>().InitializeAsync(ct));
+                Assert.Contains("duplicate", error.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            await using (var verify = new SqlConnection(connectionString))
+            {
+                await verify.OpenAsync(ct);
+                await using var command = new SqlCommand($"SELECT COUNT(*) FROM [{schemaName}].[sk_collections]", verify);
+                Assert.Equal(2, await command.ExecuteScalarAsync(ct));
+                command.CommandText = $"SELECT COUNT(*) FROM [{schemaName}].[sk_documents]";
+                Assert.Equal(2, await command.ExecuteScalarAsync(ct));
+                // Repair is an explicit caller operation; initialization never chooses a record to discard.
+                command.CommandText = $"""
+                    DELETE FROM [{schemaName}].[sk_collections] WHERE id=@collection;
+                    DELETE FROM [{schemaName}].[sk_documents] WHERE id=@document;
+                    UPDATE [{schemaName}].[sk_documents] SET external_id=REPLICATE(N'x',843) WHERE id=@original;
+                    """;
+                command.Parameters.AddWithValue("@collection", duplicateCollectionId); command.Parameters.AddWithValue("@document", duplicateDocumentId); command.Parameters.AddWithValue("@original", documentId);
+                await command.ExecuteNonQueryAsync(ct);
+            }
+            await using (var rejected = services.BuildServiceProvider())
+            {
+                var error = await Assert.ThrowsAsync<InvalidDataException>(() => rejected.GetRequiredService<ISemanticKnowledgeStore>().InitializeAsync(ct));
+                Assert.Contains("842", error.Message, StringComparison.Ordinal);
+            }
+            await using (var repair = new SqlConnection(connectionString))
+            {
+                await repair.OpenAsync(ct); await using var command = new SqlCommand($"SELECT DATALENGTH(external_id) FROM [{schemaName}].[sk_documents] WHERE id=@id", repair);
+                command.Parameters.AddWithValue("@id", documentId);
+                Assert.Equal(1686, await command.ExecuteScalarAsync(ct));
+                command.CommandText = $"UPDATE [{schemaName}].[sk_documents] SET external_id=N'document-key' WHERE id=@id";
+                await command.ExecuteNonQueryAsync(ct);
+            }
+            await using var repaired = services.BuildServiceProvider();
+            var active = repaired.GetRequiredService<ISemanticKnowledgeStore>();
+            await active.InitializeAsync(ct);
+            var catalog = repaired.GetRequiredService<IKnowledgeCatalog>();
+            await Assert.ThrowsAsync<SqlException>(() => active.UpsertDocumentAsync(input with { Id = Guid.NewGuid() }, ct));
+            await Assert.ThrowsAsync<SqlException>(() => catalog.UpsertCollectionAsync(collection with { Id = Guid.NewGuid() }, ct));
+            var tooLong = new string('x', 843);
+            await Assert.ThrowsAsync<ArgumentException>(() => active.GetOrCreateKnowledgeBaseAsync("too long", externalId: tooLong, cancellationToken: ct));
+            await Assert.ThrowsAsync<ArgumentException>(() => active.GetOrCreateCollectionAsync(kb.Id, "too long", externalId: tooLong, cancellationToken: ct));
+            await Assert.ThrowsAsync<ArgumentException>(() => active.UpsertDocumentAsync(input with { Id = Guid.NewGuid(), ExternalId = tooLong }, ct));
+            await Assert.ThrowsAsync<ArgumentException>(() => catalog.UpsertCollectionAsync(collection with { Id = Guid.NewGuid(), ExternalId = tooLong }, ct));
+            Assert.Equal(documentId, Assert.Single(await repaired.GetRequiredService<IKnowledgeStorageProvider>().GetDocumentsInCollectionAsync(kb.Id, collection.Id, ct)).Id);
+        }
+        finally
+        {
+            await using var cleanup = services.BuildServiceProvider();
+            await cleanup.GetRequiredService<IKnowledgeStorageProvider>().ResetAsync(ct);
+            await using var connection = new SqlConnection(connectionString); await connection.OpenAsync(ct);
+            await using var command = new SqlCommand($"DROP SCHEMA [{schemaName}]", connection);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+    }
+
     private sealed class StorageEmbeddingProvider : IKnowledgeEmbeddingProvider
     {
         private static readonly EmbeddingIdentity Identity = new()

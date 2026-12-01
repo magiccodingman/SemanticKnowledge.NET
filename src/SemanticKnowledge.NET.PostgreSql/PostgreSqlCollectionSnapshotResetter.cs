@@ -6,6 +6,7 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
     SemanticKnowledgePostgreSqlOptions options,
     NpgsqlDataSource dataSource) :
     IKnowledgeCollectionSnapshotResetter,
+    IKnowledgeTransactionalSnapshotResetter,
     IKnowledgeCollectionSnapshotRecoveryProvider
 {
     public async Task DiscardStagedCollectionSnapshotAsync(Guid collectionId, Guid? expectedSnapshotId = null, CancellationToken cancellationToken = default)

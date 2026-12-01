@@ -126,7 +126,7 @@ internal sealed class KnowledgeSynchronizationService(
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var schema = await storage.GetSchemaAsync(schemaId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Schema {schemaId} is not registered.");
-        var existingRecords = await storage.GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
+        var existingRecords = await storage.GetSynchronizationDocumentsAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
         var existing = existingRecords
             .Where(document => document.CollectionId == collectionId && !string.IsNullOrWhiteSpace(document.ExternalId))
             .ToDictionary(document => document.ExternalId!, StringComparer.Ordinal);
@@ -192,7 +192,7 @@ internal sealed class KnowledgeSynchronizationService(
 
         try
         {
-            var collectionDocuments = await storage.GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
+            var collectionDocuments = await storage.GetSynchronizationDocumentsAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
             var existing = collectionDocuments
                 .Where(document => !string.IsNullOrWhiteSpace(document.ExternalId))
                 .ToDictionary(document => document.ExternalId!, StringComparer.Ordinal);

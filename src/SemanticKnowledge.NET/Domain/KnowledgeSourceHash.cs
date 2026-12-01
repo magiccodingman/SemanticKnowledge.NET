@@ -11,7 +11,10 @@ public static class KnowledgeSourceHash
     /// IDs assigned to documents are excluded; namespace, schema, typed values and full UTC timestamp precision are included.
     /// Legacy hashes intentionally differ and are refreshed on the next synchronization.
     /// </summary>
-    public static string Compute(KnowledgeDocumentInput document, KnowledgeSchemaDefinition? schema = null)
+    public static string Compute(KnowledgeDocumentInput document) => Compute(document, null);
+
+    /// <summary>Includes the supplied schema definition in canonical source identity.</summary>
+    public static string Compute(KnowledgeDocumentInput document, KnowledgeSchemaDefinition? schema)
     {
         var normalized = KnowledgeDocumentCanonicalization.Normalize(document);
         using var stream = new MemoryStream();

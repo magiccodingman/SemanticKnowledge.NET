@@ -4,6 +4,7 @@ namespace SemanticKnowledge.SqlServer;
 
 internal sealed class SqlServerCollectionSnapshotResetter(SemanticKnowledgeSqlServerOptions options) :
     IKnowledgeCollectionSnapshotResetter,
+    IKnowledgeTransactionalSnapshotResetter,
     IKnowledgeCollectionSnapshotRecoveryProvider
 {
     public async Task DiscardStagedCollectionSnapshotAsync(Guid collectionId, Guid? expectedSnapshotId = null, CancellationToken cancellationToken = default)

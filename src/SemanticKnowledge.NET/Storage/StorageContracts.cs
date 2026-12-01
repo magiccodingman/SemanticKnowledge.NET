@@ -60,6 +60,9 @@ public interface IKnowledgeStorageProvider
     async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
         => (await GetDocumentsAsync(knowledgeBaseId, cancellationToken).ConfigureAwait(false))
             .Where(document => document.CollectionId == collectionId).ToArray();
+    /// <summary>Header/source-hash projection for synchronization; Tags and Values may be omitted.</summary>
+    Task<IReadOnlyList<KnowledgeDocumentRecord>> GetSynchronizationDocumentsAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+        => GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken);
     Task<IReadOnlyList<KnowledgeSearchHit>> SearchAsync(QueryEmbedding query, KnowledgeSearchRequest request, CancellationToken cancellationToken = default);
     Task DeleteDocumentAsync(Guid documentId, CancellationToken cancellationToken = default);
     Task ResetAsync(CancellationToken cancellationToken = default);
@@ -87,5 +90,19 @@ public interface IKnowledgeLexicalIndexLifecycle
 
 /// <summary>Reset removes the provider's complete owned state in one database transaction, retaining unrelated objects.</summary>
 public interface IKnowledgeAtomicResetStorage
+{
+}
+
+/// <summary>Conditional index replay that cannot overwrite derived rows for a concurrently changed canonical record.</summary>
+public interface IKnowledgeAtomicLexicalRebuildStorage
+{
+    Task<bool> TryReplaceDocumentLexicalAsync(KnowledgeDocumentRecord expected,
+        IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default);
+    Task<bool> TryReplaceCollectionLexicalAsync(KnowledgeCollectionRecord expected,
+        IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Snapshot reset hook whose physical state belongs to the matching built-in atomic-reset storage provider.</summary>
+public interface IKnowledgeTransactionalSnapshotResetter
 {
 }

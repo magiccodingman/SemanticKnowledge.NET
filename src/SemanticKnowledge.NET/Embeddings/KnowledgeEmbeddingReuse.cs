@@ -43,15 +43,22 @@ internal sealed class KnowledgeEmbeddingReuse(SemanticKnowledgeOptions options, 
 
         var records = await embeddings.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        var serialized = records.Select(record => EmbeddingSerializer.SerializeJson(record)).ToArray();
-        // Count UTF-16 payloads, references and a conservative fixed entry overhead.
-        var size = checked(256L + key.Length * 2L + serialized.Sum(record => 32L + record.Length * 2L));
-        if (size > budget) return records;
+        var serialized = new List<string>();
+        // Stop preparing cache payloads as soon as this entry cannot fit, rather than duplicating a large corpus.
+        var size = checked(256L + key.Length * 2L);
+        foreach (var record in records)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var json = EmbeddingSerializer.SerializeJson(record);
+            size = checked(size + 32L + json.Length * 2L);
+            if (size > budget) return records;
+            serialized.Add(json);
+        }
         lock (_gate)
         {
             if (_entries.ContainsKey(key)) return records;
             Trim(budget - size);
-            var node = _lru.AddFirst(new Entry(key, serialized, size));
+            var node = _lru.AddFirst(new Entry(key, serialized.ToArray(), size));
             _entries.Add(key, node);
             _bytes += size;
         }

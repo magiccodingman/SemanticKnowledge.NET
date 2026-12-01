@@ -9,7 +9,7 @@ namespace SemanticKnowledge.SqlServer;
 
 internal sealed class SqlServerKnowledgeStorageProvider(
     SemanticKnowledgeSqlServerOptions options,
-    SqlServerSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage
+    SqlServerSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage, IKnowledgeAtomicLexicalRebuildStorage
 {
     private const int EngineVersion = 1;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -29,7 +29,10 @@ internal sealed class SqlServerKnowledgeStorageProvider(
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             var vectorCapabilities = await SqlServerSemanticSearch.GetCapabilitiesAsync(connection, cancellationToken).ConfigureAwait(false);
             if (!vectorCapabilities.SupportsVectorType) throw new InvalidOperationException("This SQL Server/Azure SQL database does not expose the required native VECTOR/VECTOR_DISTANCE surface.");
+            // Validate existing identity data before any compatibility migration changes it.
+            await EnsureExternalIdentityIndexesAsync(connection, cancellationToken).ConfigureAwait(false);
             await CreateBaseSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+            await EnsureExternalIdentityIndexesAsync(connection, cancellationToken).ConfigureAwait(false);
             await EnsureCanonicalValueSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
             var metadata = await ReadMetadataAsync(connection, cancellationToken).ConfigureAwait(false); var rebuild = false;
             if (metadata is null)
@@ -51,6 +54,8 @@ internal sealed class SqlServerKnowledgeStorageProvider(
                     var generation = Guid.NewGuid(); var table = VectorTableName(generation); await CreateVectorTableAsync(connection, table, initialization.Embedding.OutputDimensions, cancellationToken).ConfigureAwait(false); await SetPendingMetadataAsync(connection, initialization, generation, table, cancellationToken).ConfigureAwait(false); _pendingVectorTable = table; _writeVectorTable = table; rebuild = true;
                 }
             }
+            foreach (var table in new[] { _activeVectorTable, _writeVectorTable }.OfType<string>().Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal))
+                await EnsureVectorMaintenanceIndexAsync(connection, table, cancellationToken).ConfigureAwait(false);
             return new KnowledgeProviderCapabilities { Provider = "SQL Server 2025/Azure SQL", MaxDimensions = SqlServerVectorLimits.MaximumDimensions, PhysicalVectorStorage = "VECTOR(float32)", ExactVectorSearch = true, ApproximateVectorSearch = vectorCapabilities.SupportsApproximateSearch, NativeAotSupported = false, RequiresEmbeddingRebuild = rebuild };
         }
         finally { _gate.Release(); }
@@ -71,6 +76,7 @@ internal sealed class SqlServerKnowledgeStorageProvider(
     public async Task<KnowledgeBaseRecord> GetOrCreateKnowledgeBaseAsync(string title, string? externalId = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ValidateExternalId(externalId);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using (var serialize = new SqlCommand($"SELECT TOP (1) id FROM {Q("sk_knowledge_bases")} WITH (TABLOCKX,HOLDLOCK)", connection, transaction)) await serialize.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
@@ -87,6 +93,7 @@ internal sealed class SqlServerKnowledgeStorageProvider(
     public async Task<KnowledgeCollectionRecord> GetOrCreateCollectionAsync(Guid knowledgeBaseId, string title, Guid? parentCollectionId = null, Guid? defaultSchemaId = null, string? externalId = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ValidateExternalId(externalId);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await RequireKnowledgeBaseAsync(connection, transaction, knowledgeBaseId, cancellationToken).ConfigureAwait(false);
@@ -133,9 +140,12 @@ internal sealed class SqlServerKnowledgeStorageProvider(
 
     private async Task UpsertDocumentCoreAsync(KnowledgeDocumentRecord document, IReadOnlyList<SemanticSourceRecord> semanticSources, IReadOnlyList<LexicalSourceRecord>? lexicalSources, CancellationToken cancellationToken)
     {
+        ValidateExternalId(document.ExternalId);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (SqlTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
-        await using (var command = new SqlCommand($"UPDATE {Q("sk_documents")} SET external_id=@external,knowledge_base_id=@kb,collection_id=@collection,schema_id=@schema,title=@title,description=@description,source_hash=@hash WHERE id=@id; IF @@ROWCOUNT=0 INSERT INTO {Q("sk_documents")}(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES(@id,@external,@kb,@collection,@schema,@title,@description,@hash);", connection, transaction)) { command.Parameters.AddWithValue("@id", document.Id); command.Parameters.AddWithValue("@external", (object?)document.ExternalId ?? DBNull.Value); command.Parameters.AddWithValue("@kb", document.KnowledgeBaseId); command.Parameters.AddWithValue("@collection", document.CollectionId); command.Parameters.AddWithValue("@schema", document.SchemaId); command.Parameters.AddWithValue("@title", document.Title); command.Parameters.AddWithValue("@description", document.Description); command.Parameters.AddWithValue("@hash", (object?)document.SourceHash ?? DBNull.Value); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
+        var previousCollection = await LockDocumentScopeAsync(connection, (SqlTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
+        await using (var command = new SqlCommand(previousCollection is null
+            ? $"INSERT INTO {Q("sk_documents")}(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES(@id,@external,@kb,@collection,@schema,@title,@description,@hash)"
+            : $"UPDATE {Q("sk_documents")} SET external_id=@external,knowledge_base_id=@kb,collection_id=@collection,schema_id=@schema,title=@title,description=@description,source_hash=@hash WHERE id=@id", connection, transaction)) { command.Parameters.AddWithValue("@id", document.Id); command.Parameters.AddWithValue("@external", (object?)document.ExternalId ?? DBNull.Value); command.Parameters.AddWithValue("@kb", document.KnowledgeBaseId); command.Parameters.AddWithValue("@collection", document.CollectionId); command.Parameters.AddWithValue("@schema", document.SchemaId); command.Parameters.AddWithValue("@title", document.Title); command.Parameters.AddWithValue("@description", document.Description); command.Parameters.AddWithValue("@hash", (object?)document.SourceHash ?? DBNull.Value); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
         await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_tags")} WHERE document_id=@id", cancellationToken, ("@id", document.Id)).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_values")} WHERE document_id=@id", cancellationToken, ("@id", document.Id)).ConfigureAwait(false); foreach (var tag in document.Tags) await ExecuteAsync(connection, transaction, $"INSERT INTO {Q("sk_document_tags")}(document_id,tag) VALUES(@id,@tag)", cancellationToken, ("@id", document.Id), ("@tag", tag)).ConfigureAwait(false); foreach (var pair in document.Values) await InsertValueAsync(connection, transaction, document.Id, pair.Key, pair.Value, cancellationToken).ConfigureAwait(false); await DeleteSemanticRowsAsync(connection, transaction, document.Id, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false); foreach (var source in semanticSources) await InsertSemanticSourceAsync(connection, transaction, source, cancellationToken).ConfigureAwait(false); if (lexicalSources is not null)
             await SqlServerAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, (SqlTransaction)transaction, options.Schema, document.Id, SemanticEntityKind.Document, lexicalSources, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -150,6 +160,26 @@ internal sealed class SqlServerKnowledgeStorageProvider(
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsAsync(Guid? knowledgeBaseId = null, CancellationToken cancellationToken = default)
         => ReadDocumentsInScopeAsync(knowledgeBaseId, null, cancellationToken);
+
+    public async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetSynchronizationDocumentsAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+    {
+        if (knowledgeBaseId == Guid.Empty || collectionId == Guid.Empty) throw new ArgumentException("KnowledgeBase and Collection IDs are required.");
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new SqlCommand($"SELECT id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM {Q("sk_documents")} WHERE knowledge_base_id=@kb AND collection_id=@collection ORDER BY id", connection);
+        command.Parameters.AddWithValue("@kb", knowledgeBaseId);
+        command.Parameters.AddWithValue("@collection", collectionId);
+        var documents = new List<KnowledgeDocumentRecord>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            documents.Add(new KnowledgeDocumentRecord
+            {
+                Id = reader.GetGuid(0), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1),
+                KnowledgeBaseId = reader.GetGuid(2), CollectionId = reader.GetGuid(3), SchemaId = reader.GetGuid(4),
+                Title = reader.GetString(5), Description = reader.GetString(6),
+                SourceHash = reader.IsDBNull(7) ? null : reader.GetString(7)
+            });
+        return documents;
+    }
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
     {
@@ -190,7 +220,7 @@ internal sealed class SqlServerKnowledgeStorageProvider(
         }
         var compiled = SqlServerFilterCompiler.Compile(request.Filter, options.Schema); var scope = BuildScopeSql(collectionIds, out var scopeParameters); var where = $"t.item_kind='document' AND t.knowledge_base_id=@sk_kb AND t.item_id IN (SELECT d.id FROM {Q("sk_documents")} d WHERE d.knowledge_base_id=@sk_kb AND ({compiled.Sql}){scope})";
         var search = await semanticSearch.SearchAsync<Guid>(connection, query, CandidateQuery(table, where), new DatabaseSemanticSearchOptions { Top = request.Top, CandidateCount = request.CandidateCount }, command => { command.Parameters.AddWithValue("@sk_kb", request.KnowledgeBaseId); foreach (var p in compiled.Parameters) command.Parameters.Add(Clone(p)); foreach (var p in scopeParameters) command.Parameters.Add(Clone(p)); }, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var hits = new List<KnowledgeSearchHit>(); foreach (var result in search.Results) { var document = await ReadDocumentAsync(connection, result.Item, cancellationToken).ConfigureAwait(false); if (document is null) continue; var matches = result.Fields.SelectMany(field => field.Matches.Select(match => new KnowledgeMatchedChunk { FieldKey = field.Name, RawSimilarity = match.RawSimilarity, AdjustedSimilarity = match.AdjustedSimilarity, TokenCount = match.Embedding.Source.TokenCount, CharacterRange = match.Embedding.Source.CharacterRange, Text = request.Include == KnowledgeResultInclude.MetadataOnly ? null : match.Embedding.Text })).ToArray(); hits.Add(new KnowledgeSearchHit { DocumentId = document.Id, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Score = result.Score, Title = document.Title, Description = document.Description, Tags = document.Tags, Matches = matches, Scoring = result.Scoring }); } return hits;
+        var hits = new List<KnowledgeSearchHit>(); foreach (var result in search.Results) { var document = await ReadDocumentAsync(connection, result.Item, cancellationToken, includeValues: false).ConfigureAwait(false); if (document is null || document.KnowledgeBaseId != request.KnowledgeBaseId || (collectionIds.Length > 0 && !collectionIds.Contains(document.CollectionId))) continue; var matches = result.Fields.SelectMany(field => field.Matches.Select(match => new KnowledgeMatchedChunk { FieldKey = field.Name, RawSimilarity = match.RawSimilarity, AdjustedSimilarity = match.AdjustedSimilarity, TokenCount = match.Embedding.Source.TokenCount, CharacterRange = match.Embedding.Source.CharacterRange, Text = request.Include == KnowledgeResultInclude.MetadataOnly ? null : match.Embedding.Text })).ToArray(); hits.Add(new KnowledgeSearchHit { DocumentId = document.Id, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Score = result.Score, Title = document.Title, Description = document.Description, Tags = document.Tags, Matches = matches, Scoring = result.Scoring }); } return hits;
     }
 
     public Task DeleteDocumentAsync(Guid documentId, CancellationToken cancellationToken = default)
@@ -200,9 +230,94 @@ internal sealed class SqlServerKnowledgeStorageProvider(
         => DeleteDocumentCoreAsync(documentId, true, cancellationToken);
 
     private async Task DeleteDocumentCoreAsync(Guid documentId, bool includeLexical, CancellationToken cancellationToken) { await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (SqlTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false); await DeleteSemanticRowsAsync(connection, transaction, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_tags")} WHERE document_id=@id; DELETE FROM {Q("sk_document_values")} WHERE document_id=@id; DELETE FROM {Q("sk_documents")} WHERE id=@id", cancellationToken, ("@id", documentId)).ConfigureAwait(false); if (includeLexical)
+        if (await LockDocumentScopeAsync(connection, (SqlTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false) is null) return; await DeleteSemanticRowsAsync(connection, transaction, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false); await ExecuteAsync(connection, transaction, $"DELETE FROM {Q("sk_document_tags")} WHERE document_id=@id; DELETE FROM {Q("sk_document_values")} WHERE document_id=@id; DELETE FROM {Q("sk_documents")} WHERE id=@id", cancellationToken, ("@id", documentId)).ConfigureAwait(false); if (includeLexical)
             await SqlServerAdvancedKnowledgeSearchProvider.DeleteSourcesInTransactionAsync(connection, (SqlTransaction)transaction, options.Schema, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false); }
+
+
+    public async Task<bool> TryReplaceDocumentLexicalAsync(KnowledgeDocumentRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.CollectionId, expected.KnowledgeBaseId, false, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadDocumentCoreAsync(connection, transaction, expected.Id, cancellationToken, includeValues: true).ConfigureAwait(false);
+        if (current is null || !SameCanonicalDocument(current, expected))
+            return false;
+        await SqlServerAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, expected.Id, SemanticEntityKind.Document, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> TryReplaceCollectionLexicalAsync(KnowledgeCollectionRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.Id, expected.KnowledgeBaseId, true, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadCollectionCoreAsync(connection, transaction, expected.Id, cancellationToken).ConfigureAwait(false);
+        if (current is null || current.KnowledgeBaseId != expected.KnowledgeBaseId ||
+            current.ParentCollectionId != expected.ParentCollectionId || current.DefaultSchemaId != expected.DefaultSchemaId ||
+            current.ExternalId != expected.ExternalId || current.Title != expected.Title || current.Description != expected.Description ||
+            !new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags))
+            return false;
+        await SqlServerAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, expected.Id, SemanticEntityKind.Collection, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> TryLockCollectionForLexicalReplayAsync(SqlConnection connection, SqlTransaction transaction, Guid collectionId, Guid knowledgeBaseId, bool lockKnowledgeBase, CancellationToken cancellationToken)
+    {
+        // Catalog changes lock KnowledgeBase then Collection; documents and snapshot publication only require Collection.
+        if (lockKnowledgeBase)
+        {
+            await using var knowledgeBase = new SqlCommand($"SELECT id FROM {Q("sk_knowledge_bases")} WITH (UPDLOCK,HOLDLOCK) WHERE id=@id", connection, transaction);
+            knowledgeBase.Parameters.AddWithValue("@id", knowledgeBaseId);
+            if (await knowledgeBase.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null or DBNull)
+                return false;
+        }
+        await using var collection = new SqlCommand($"SELECT knowledge_base_id FROM {Q("sk_collections")} WITH (UPDLOCK,HOLDLOCK) WHERE id=@id", connection, transaction);
+        collection.Parameters.AddWithValue("@id", collectionId);
+        var owner = await collection.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return owner is not null and not DBNull && (Guid)owner == knowledgeBaseId;
+    }
+
+    private async Task<KnowledgeCollectionRecord?> ReadCollectionCoreAsync(SqlConnection connection, SqlTransaction transaction, Guid collectionId, CancellationToken cancellationToken)
+    {
+        KnowledgeCollectionRecord current;
+        await using var command = new SqlCommand($"SELECT knowledge_base_id,parent_collection_id,default_schema_id,external_id,title,description FROM {Q("sk_collections")} WHERE id=@id", connection, transaction);
+        command.Parameters.AddWithValue("@id", collectionId);
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            current = new KnowledgeCollectionRecord
+            {
+                Id = collectionId, KnowledgeBaseId = reader.GetGuid(0),
+                ParentCollectionId = reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                DefaultSchemaId = reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                ExternalId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                Title = reader.GetString(4), Description = reader.GetString(5)
+            };
+        }
+        var tags = new List<string>();
+        await using var tagCommand = new SqlCommand($"SELECT tag FROM {Q("sk_collection_tags")} WHERE collection_id=@id ORDER BY tag", connection, transaction);
+        tagCommand.Parameters.AddWithValue("@id", collectionId);
+        await using (var reader = await tagCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) tags.Add(reader.GetString(0));
+        return current with { Tags = tags };
+    }
+
+    private static bool SameCanonicalDocument(KnowledgeDocumentRecord current, KnowledgeDocumentRecord expected)
+        => current.KnowledgeBaseId == expected.KnowledgeBaseId && current.CollectionId == expected.CollectionId &&
+           current.SchemaId == expected.SchemaId && current.ExternalId == expected.ExternalId &&
+           current.SourceHash == expected.SourceHash && current.Title == expected.Title && current.Description == expected.Description &&
+           new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags) &&
+           current.Values.Count == expected.Values.Count &&
+           expected.Values.All(pair => current.Values.TryGetValue(pair.Key, out var value) && value == pair.Value);
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
@@ -256,7 +371,16 @@ internal sealed class SqlServerKnowledgeStorageProvider(
             IF OBJECT_ID(N'{Q("sk_document_values")}',N'U') IS NULL CREATE TABLE {Q("sk_document_values")}(document_id uniqueidentifier NOT NULL,field_key nvarchar(512) NOT NULL,value_type int NOT NULL,text_value nvarchar(max) NULL,int_value bigint NULL,decimal_value decimal(38,12) NULL,decimal_text nvarchar(64) NULL,decimal_key varchar(58) COLLATE Latin1_General_100_BIN2 NULL,bool_value bit NULL,datetime_value datetimeoffset NULL,guid_value uniqueidentifier NULL,CONSTRAINT pk_sk_mssql_values PRIMARY KEY(document_id,field_key));
             IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'ix_sk_mssql_values_int' AND object_id=OBJECT_ID(N'{Q("sk_document_values")}')) CREATE INDEX ix_sk_mssql_values_int ON {Q("sk_document_values")}(field_key,int_value); IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'ix_sk_mssql_values_decimal' AND object_id=OBJECT_ID(N'{Q("sk_document_values")}')) CREATE INDEX ix_sk_mssql_values_decimal ON {Q("sk_document_values")}(field_key,decimal_value); IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'ix_sk_mssql_values_datetime' AND object_id=OBJECT_ID(N'{Q("sk_document_values")}')) CREATE INDEX ix_sk_mssql_values_datetime ON {Q("sk_document_values")}(field_key,datetime_value); IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'ix_sk_mssql_values_guid' AND object_id=OBJECT_ID(N'{Q("sk_document_values")}')) CREATE INDEX ix_sk_mssql_values_guid ON {Q("sk_document_values")}(field_key,guid_value);
             IF OBJECT_ID(N'{Q("sk_semantic_sources")}',N'U') IS NULL CREATE TABLE {Q("sk_semantic_sources")}(id uniqueidentifier NOT NULL PRIMARY KEY,item_id uniqueidentifier NOT NULL,entity_kind int NOT NULL,knowledge_base_id uniqueidentifier NOT NULL,collection_id uniqueidentifier NOT NULL,document_id uniqueidentifier NULL,field_id uniqueidentifier NOT NULL,field_key nvarchar(512) NOT NULL,field_weight real NOT NULL,fingerprint nvarchar(512) NOT NULL,token_count int NOT NULL,char_start int NOT NULL,char_length int NOT NULL,record_json nvarchar(max) NOT NULL);
+            IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name=N'ix_sk_mssql_semantic_item' AND object_id=OBJECT_ID(N'{Q("sk_semantic_sources")}')) CREATE INDEX ix_sk_mssql_semantic_item ON {Q("sk_semantic_sources")}(item_id,entity_kind);
             """, connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureVectorMaintenanceIndexAsync(SqlConnection connection, string table, CancellationToken cancellationToken)
+    {
+        // Only index scalar identifiers; the VECTOR payload is not an ordinary index key.
+        await using var command = new SqlCommand($"IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(@table) AND name=N'ix_sk_mssql_vector_item') CREATE INDEX ix_sk_mssql_vector_item ON {Q(table)}(item_id,item_kind)", connection);
+        command.Parameters.AddWithValue("@table", Q(table));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task CreateVectorTableAsync(SqlConnection connection, string table, int dimensions, CancellationToken cancellationToken) { await using var command = new SqlCommand($"CREATE TABLE {Q(table)}(item_id uniqueidentifier NOT NULL,item_kind varchar(16) NOT NULL,field_name nvarchar(512) NOT NULL,fingerprint nvarchar(512) NOT NULL,knowledge_base_id uniqueidentifier NOT NULL,collection_id uniqueidentifier NOT NULL,embedding VECTOR({dimensions}) NOT NULL,record_json nvarchar(max) NOT NULL,field_weight real NOT NULL)", connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
@@ -301,7 +425,7 @@ internal sealed class SqlServerKnowledgeStorageProvider(
         var values = new Dictionary<string, KnowledgeValue>(StringComparer.OrdinalIgnoreCase); if (includeValues) await using (var command = new SqlCommand($"SELECT field_key,value_type,text_value,int_value,decimal_value,bool_value,datetime_value,guid_value,decimal_text FROM {Q("sk_document_values")} WHERE document_id=@id", connection, transaction)) { command.Parameters.AddWithValue("@id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) values[reader.GetString(0)] = ReadValue(reader); }
         return new KnowledgeDocumentRecord { Id = id, ExternalId = external, KnowledgeBaseId = kb, CollectionId = collection, SchemaId = schema, Title = title, Description = description, Tags = tags, Values = values, SourceHash = hash };
     }
-    private static KnowledgeValue ReadValue(SqlDataReader reader) => (KnowledgeFieldType)reader.GetInt32(1) switch { KnowledgeFieldType.Text => KnowledgeValue.From(reader.IsDBNull(2) ? null : reader.GetString(2)), KnowledgeFieldType.Int64 => KnowledgeValue.From(reader.GetInt64(3)), KnowledgeFieldType.Decimal => reader.IsDBNull(8) ? reader.IsDBNull(4) ? new KnowledgeValue { Type = KnowledgeFieldType.Decimal } : KnowledgeValue.From(reader.GetDecimal(4)) : KnowledgeValue.From(KnowledgeDecimalEncoding.Parse(reader.GetString(8))), KnowledgeFieldType.Boolean => KnowledgeValue.From(reader.GetBoolean(5)), KnowledgeFieldType.DateTimeOffset => KnowledgeValue.From(reader.GetFieldValue<DateTimeOffset>(6)), KnowledgeFieldType.Guid => KnowledgeValue.From(reader.GetGuid(7)), var type => throw new InvalidOperationException($"Unsupported stored value type {type}.") };
+    private static KnowledgeValue ReadValue(SqlDataReader reader) => (KnowledgeFieldType)reader.GetInt32(1) switch { KnowledgeFieldType.Text => KnowledgeValue.From(reader.IsDBNull(2) ? null : reader.GetString(2)), KnowledgeFieldType.Int64 => reader.IsDBNull(3) ? new KnowledgeValue { Type = KnowledgeFieldType.Int64 } : KnowledgeValue.From(reader.GetInt64(3)), KnowledgeFieldType.Decimal => reader.IsDBNull(8) ? reader.IsDBNull(4) ? new KnowledgeValue { Type = KnowledgeFieldType.Decimal } : KnowledgeValue.From(reader.GetDecimal(4)) : KnowledgeValue.From(KnowledgeDecimalEncoding.Parse(reader.GetString(8))), KnowledgeFieldType.Boolean => reader.IsDBNull(5) ? new KnowledgeValue { Type = KnowledgeFieldType.Boolean } : KnowledgeValue.From(reader.GetBoolean(5)), KnowledgeFieldType.DateTimeOffset => reader.IsDBNull(6) ? new KnowledgeValue { Type = KnowledgeFieldType.DateTimeOffset } : KnowledgeValue.From(reader.GetFieldValue<DateTimeOffset>(6)), KnowledgeFieldType.Guid => reader.IsDBNull(7) ? new KnowledgeValue { Type = KnowledgeFieldType.Guid } : KnowledgeValue.From(reader.GetGuid(7)), var type => throw new InvalidOperationException($"Unsupported stored value type {type}.") };
 
     private SqlServerCandidateQuery CandidateQuery(string table, string where) => new() { Table = $"{options.Schema}.{table}", ItemKeyColumn = "item_id", FieldNameColumn = "field_name", FingerprintColumn = "fingerprint", VectorColumn = "embedding", RecordJsonColumn = "record_json", FieldWeightColumn = "field_weight", AdditionalWhereSql = where, VectorDimensions = null, SearchMode = SqlServerVectorSearchMode.Exact };
     private async Task<Guid[]> ExpandCollectionsAsync(SqlConnection connection, IReadOnlyList<Guid> seeds, CancellationToken cancellationToken) { var names = new string[seeds.Count]; await using var command = new SqlCommand(); command.Connection = connection; for (var i = 0; i < seeds.Count; i++) { names[i] = $"@c{i}"; command.Parameters.AddWithValue(names[i], seeds[i]); } command.CommandText = $"WITH sk_scope AS (SELECT id,CAST('|' + CONVERT(varchar(36),id) + '|' AS varchar(max)) AS visited FROM {Q("sk_collections")} WHERE id IN ({string.Join(',', names)}) UNION ALL SELECT c.id,CAST(s.visited + CONVERT(varchar(36),c.id) + '|' AS varchar(max)) FROM {Q("sk_collections")} c JOIN sk_scope s ON c.parent_collection_id=s.id WHERE CHARINDEX('|' + CONVERT(varchar(36),c.id) + '|',s.visited)=0) SELECT DISTINCT id FROM sk_scope OPTION (MAXRECURSION 32767)"; var result = new List<Guid>(); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) result.Add(reader.GetGuid(0)); return result.ToArray(); }
@@ -309,7 +433,10 @@ internal sealed class SqlServerKnowledgeStorageProvider(
     private static SqlParameter Clone(SqlParameter p) => new(p.ParameterName, p.Value);
 
     private async Task<KnowledgeBaseRecord?> FindKnowledgeBaseAsync(SqlConnection connection, string title, string? externalId, CancellationToken cancellationToken, SqlTransaction? transaction = null) { await using var command = new SqlCommand(externalId is null ? $"SELECT TOP 1 id,external_id,title,description FROM {Q("sk_knowledge_bases")} WHERE title=@title" : $"SELECT TOP 1 id,external_id,title,description FROM {Q("sk_knowledge_bases")} WHERE external_id=@external", connection, transaction); command.Parameters.AddWithValue("@title", title.Trim()); command.Parameters.AddWithValue("@external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeBaseRecord { Id = reader.GetGuid(0), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1), Title = reader.GetString(2), Description = reader.GetString(3) } : null; }
-    private async Task<KnowledgeCollectionRecord?> FindCollectionAsync(SqlConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, SqlTransaction? transaction = null) { await using var command = new SqlCommand(externalId is null ? $"SELECT TOP 1 id,default_schema_id,external_id,title,description,parent_collection_id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND title=@title AND ((@parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=@parent)" : $"SELECT TOP 1 id,default_schema_id,external_id,title,description,parent_collection_id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND external_id=@external", connection, transaction); command.Parameters.AddWithValue("@kb", kb); command.Parameters.AddWithValue("@title", title.Trim()); command.Parameters.AddWithValue("@parent", (object?)parent ?? DBNull.Value); command.Parameters.AddWithValue("@external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeCollectionRecord { Id = reader.GetGuid(0), KnowledgeBaseId = kb, ParentCollectionId = reader.IsDBNull(5) ? null : reader.GetGuid(5), DefaultSchemaId = reader.IsDBNull(1) ? null : reader.GetGuid(1), ExternalId = reader.IsDBNull(2) ? null : reader.GetString(2), Title = reader.GetString(3), Description = reader.GetString(4) } : null; }
+    private async Task<KnowledgeCollectionRecord?> FindCollectionAsync(SqlConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, SqlTransaction transaction) { await using var command = new SqlCommand(externalId is null ? $"SELECT TOP 1 id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND title=@title AND ((@parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=@parent)" : $"SELECT TOP 1 id FROM {Q("sk_collections")} WHERE knowledge_base_id=@kb AND external_id=@external", connection, transaction); command.Parameters.AddWithValue("@kb", kb); command.Parameters.AddWithValue("@title", title.Trim()); command.Parameters.AddWithValue("@parent", (object?)parent ?? DBNull.Value); command.Parameters.AddWithValue("@external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var collectionId = reader.GetGuid(0);
+        await reader.DisposeAsync().ConfigureAwait(false);
+        return await ReadCollectionCoreAsync(connection, transaction, collectionId, cancellationToken).ConfigureAwait(false); }
     private async Task<IReadOnlyList<string>> ReadCollectionTagsAsync(SqlConnection connection, Guid id, CancellationToken cancellationToken) { var result = new List<string>(); await using var command = new SqlCommand($"SELECT tag FROM {Q("sk_collection_tags")} WHERE collection_id=@id ORDER BY tag", connection); command.Parameters.AddWithValue("@id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) result.Add(reader.GetString(0)); return result; }
 
     private async Task<StoreMetadata?> ReadMetadataAsync(SqlConnection connection, CancellationToken cancellationToken) { await using var command = new SqlCommand($"SELECT database_version,active_vector_table,active_fingerprint,active_dimensions,pending_vector_table FROM {Q("sk_store_metadata")} WHERE singleton=1", connection); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null; return new StoreMetadata(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetString(4)); }
@@ -320,6 +447,71 @@ internal sealed class SqlServerKnowledgeStorageProvider(
     private string Q(string table) => $"{QI(options.Schema)}.{QI(table)}"; private static string QI(string id) => $"[{id.Replace("]", "]]", StringComparison.Ordinal)}]"; private static string VectorTableName(Guid generation) => "sk_vectors_" + generation.ToString("N");
     private static async Task ExecuteAsync(SqlConnection connection, SqlTransaction transaction, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters) { await using var command = new SqlCommand(sql, connection, transaction); foreach (var p in parameters) command.Parameters.AddWithValue(p.Name, p.Value); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
     private sealed record StoreMetadata(int DatabaseVersion, string ActiveVectorTable, string ActiveFingerprint, int ActiveDimensions, string? PendingVectorTable);
+
+
+    // The nonclustered composite key reserves 16 of SQL Server's 1700 bytes for KnowledgeBaseId.
+    // string.Length counts UTF-16 code units, matching nvarchar's two-byte storage units.
+    internal static void ValidateExternalId(string? externalId)
+    {
+        if (externalId is { Length: > 842 })
+            throw new ArgumentException("SQL Server ExternalId values cannot exceed 842 UTF-16 code units. Shorten the external identifier explicitly; SemanticKnowledge never truncates identity values.", nameof(externalId));
+    }
+
+    private async Task EnsureExternalIdentityIndexesAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using (var ready = new SqlCommand("""
+            SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON t.object_id=i.object_id
+            WHERE t.schema_id=SCHEMA_ID(@schema) AND i.is_unique=1 AND
+            ((t.name=N'sk_collections' AND i.name=N'ux_sk_mssql_collections_external') OR
+             (t.name=N'sk_documents' AND i.name=N'ux_sk_mssql_documents_external'))
+            """, connection))
+        {
+            ready.Parameters.AddWithValue("@schema", options.Schema);
+            if (Convert.ToInt32(await ready.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 2) return;
+        }
+
+        var existingTables = new List<string>();
+        foreach (var table in new[] { "sk_knowledge_bases", "sk_collections", "sk_documents" })
+        {
+            await using var inspect = new SqlCommand("SELECT OBJECT_ID(@table,N'U')", connection);
+            inspect.Parameters.AddWithValue("@table", Q(table));
+            if (await inspect.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null and not DBNull)
+                existingTables.Add(table);
+        }
+        if (existingTables.Count == 0) return;
+
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        // Match catalog/publication lock order and keep validation and index installation indivisible.
+        foreach (var table in existingTables)
+        {
+            await using var locked = new SqlCommand($"SELECT TOP (1) id FROM {Q(table)} WITH (TABLOCKX,HOLDLOCK)", connection, transaction);
+            await locked.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // Preflight every table before creating any index. Failures preserve all existing rows.
+        foreach (var table in existingTables)
+        {
+            await using (var length = new SqlCommand($"SELECT TOP (1) id FROM {Q(table)} WHERE DATALENGTH(external_id)>1684", connection, transaction))
+            {
+                if (await length.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is Guid id)
+                    throw new InvalidDataException($"Cannot migrate SQL Server external identities: {table} record {id} has an ExternalId longer than 842 UTF-16 code units. Explicitly shorten that identifier and retry; no rows were changed or truncated.");
+            }
+            var scope = table == "sk_knowledge_bases" ? "" : "knowledge_base_id,";
+            await using var duplicate = new SqlCommand($"SELECT TOP (1) 1 FROM {Q(table)} WHERE external_id IS NOT NULL GROUP BY {scope}external_id HAVING COUNT_BIG(*)>1", connection, transaction);
+            if (await duplicate.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null and not DBNull)
+                throw new InvalidDataException($"Cannot migrate SQL Server external identities: {table} contains duplicate non-null ExternalId values{(table == "sk_knowledge_bases" ? "" : " within a KnowledgeBase")}, using this database's collation. Resolve those identities explicitly and retry; no rows were changed or deduplicated.");
+        }
+
+        foreach (var table in existingTables.Where(value => value != "sk_knowledge_bases"))
+        {
+            var index = table == "sk_collections" ? "ux_sk_mssql_collections_external" : "ux_sk_mssql_documents_external";
+            await using var create = new SqlCommand($"IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(@table) AND name=@index) CREATE UNIQUE NONCLUSTERED INDEX {QI(index)} ON {Q(table)}(knowledge_base_id,external_id) WHERE external_id IS NOT NULL", connection, transaction);
+            create.Parameters.AddWithValue("@table", Q(table));
+            create.Parameters.AddWithValue("@index", index);
+            await create.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     private async Task EnsureCanonicalValueSchemaAsync(SqlConnection connection, CancellationToken cancellationToken)
     {

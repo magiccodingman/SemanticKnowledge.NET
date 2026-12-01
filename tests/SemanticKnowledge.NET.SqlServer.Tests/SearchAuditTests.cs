@@ -1,3 +1,5 @@
+using System.Data.SqlTypes;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using OnnxTextEmbeddings;
 using SemanticKnowledge.SqlServer;
@@ -21,13 +23,26 @@ public sealed class SearchAuditTests
         await store.InitializeAsync(ct);
         try
         {
+            // ASCII filter folding must be independent of the stored text column's locale.
+            await using (var localeConnection = new SqlConnection(connectionString))
+            {
+                await localeConnection.OpenAsync(ct);
+                await using var locale = new SqlCommand($"ALTER TABLE [{schemaName}].[sk_document_values] ALTER COLUMN text_value nvarchar(max) COLLATE Turkish_CI_AS NULL", localeConnection);
+                await locale.ExecuteNonQueryAsync(ct);
+            }
             var kb = await store.GetOrCreateKnowledgeBaseAsync("Audit", cancellationToken: ct);
             var collection = await store.GetOrCreateCollectionAsync(kb.Id, "Audit collection", cancellationToken: ct);
             var schema = new KnowledgeSchemaBuilder("audit")
-                .Text(KnowledgeSystemFields.Body, 20, SemanticMode.Chunked).Text("status").Int64("version").Decimal("amount").Build();
+                .Text(KnowledgeSystemFields.Body, 20, SemanticMode.Chunked).Text("status").Int64("version").Decimal("amount").GuidField("identifier").Build();
             await store.EnsureSchemaAsync(schema, ct);
-            var active = await Put("needle active", "Active", true, 1.0000000000000000000000000001m, 2);
-            var inactive = await Put("needle inactive", "Inactive", false, 1m, 1);
+            // SQL uniqueidentifier prioritizes different bytes from Guid.CompareTo.
+            // These values reverse their native SQL and canonical Guid order.
+            var guidLow = Guid.Parse("00000001-0000-0000-0000-ffffffffffff");
+            var guidHigh = Guid.Parse("00000002-0000-0000-0000-000000000000");
+            Assert.True(guidLow.CompareTo(guidHigh) < 0);
+            Assert.True(new SqlGuid(guidLow).CompareTo(new SqlGuid(guidHigh)) > 0);
+            var active = await Put("needle active", "Active", true, 1.0000000000000000000000000001m, 2, identifier: guidLow);
+            var inactive = await Put("needle inactive", "Inactive", false, 1m, 1, identifier: guidHigh);
             var missing = await Put("needle missing", null, false, -0.0000000000000000000000000001m, null, omitStatus: true);
             var nullText = await Put("needle null", null, false, 0m, null);
             var trailing = await Put("needle space", "Active ", false, decimal.MaxValue, 3);
@@ -53,6 +68,11 @@ public sealed class SearchAuditTests
                 (KnowledgeFilters.Gt("amount", KnowledgeValue.From(1m)), [active, trailing]),
                 (KnowledgeFilters.Lt("amount", KnowledgeValue.From(0m)), [missing]),
                 (KnowledgeFilters.Ne("version", KnowledgeValue.From(2L)), [inactive, missing, nullText, trailing]),
+                (KnowledgeFilters.Eq("identifier", KnowledgeValue.From(guidLow)), [active]),
+                (KnowledgeFilters.Lt("identifier", KnowledgeValue.From(guidHigh)), [active]),
+                (KnowledgeFilters.Lte("identifier", KnowledgeValue.From(guidLow)), [active]),
+                (KnowledgeFilters.Gt("identifier", KnowledgeValue.From(guidLow)), [inactive]),
+                (KnowledgeFilters.Gte("identifier", KnowledgeValue.From(guidHigh)), [inactive]),
                 (KnowledgeFilters.And(), [active, inactive, missing, nullText, trailing]),
                 (KnowledgeFilters.Or(), [])
             ];
@@ -75,11 +95,12 @@ public sealed class SearchAuditTests
                 .Add(KnowledgeRetrievalStage.Lexical(KnowledgeSearchField.Title(), KnowledgeSearchField.Body()).Candidates(1)).Take(10), ct);
             Assert.Single(bounded);
 
-            async Task<Guid> Put(string title, string? status, bool approved, decimal amount, long? version, bool omitStatus = false, string body = "needle body")
+            async Task<Guid> Put(string title, string? status, bool approved, decimal amount, long? version, bool omitStatus = false, string body = "needle body", Guid? identifier = null)
             {
                 var values = new Dictionary<string, KnowledgeValue> { [KnowledgeSystemFields.Body] = KnowledgeValue.From(body), ["amount"] = KnowledgeValue.From(amount) };
                 if (!omitStatus) values["status"] = KnowledgeValue.From(status);
                 if (version is { } number) values["version"] = KnowledgeValue.From(number);
+                if (identifier is { } guid) values["identifier"] = KnowledgeValue.From(guid);
                 return await store.UpsertDocumentAsync(new KnowledgeDocumentInput
                 { KnowledgeBaseId = kb.Id, CollectionId = collection.Id, SchemaId = schema.Id, Title = title, Tags = approved ? ["Approved"] : [], Values = values }, ct);
             }

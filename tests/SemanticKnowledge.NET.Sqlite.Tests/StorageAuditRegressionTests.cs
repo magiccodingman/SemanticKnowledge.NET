@@ -30,6 +30,13 @@ public sealed class StorageAuditRegressionTests
                 Assert.Equal(values.Count(value => value > 0), positive.Count);
                 var metadata = await provider.GetRequiredService<IKnowledgeStorageProvider>().GetDocumentMetadataAsync(saved[0].Id, ct);
                 Assert.NotNull(metadata); Assert.Empty(metadata.Values);
+                var synchronizationRows = await provider.GetRequiredService<IKnowledgeStorageProvider>().GetSynchronizationDocumentsAsync(kb.Id, collection.Id, ct);
+                Assert.Equal(saved.Count, synchronizationRows.Count);
+                Assert.All(synchronizationRows, row =>
+                {
+                    Assert.Equal(kb.Id, row.KnowledgeBaseId); Assert.Equal(collection.Id, row.CollectionId);
+                    Assert.NotNull(row.SourceHash); Assert.Empty(row.Values); Assert.Empty(row.Tags);
+                });
             }
             await using var reopened = Build(path);
             foreach (var row in saved)
@@ -100,8 +107,10 @@ public sealed class StorageAuditRegressionTests
             var parents = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() => store.GetOrCreateCollectionAsync(kb.Id, "parent", cancellationToken: ct), ct)));
             var parent = parents[0]; Assert.All(parents, row => Assert.Equal(parent.Id, row.Id));
             var child = await store.GetOrCreateCollectionAsync(kb.Id, "child", parent.Id, externalId: "child-key", cancellationToken: ct);
+            await provider.GetRequiredService<IKnowledgeCatalog>().UpsertCollectionAsync(child with { Tags = ["retained"] }, ct);
             var found = await store.GetOrCreateCollectionAsync(kb.Id, "ignored", externalId: "child-key", cancellationToken: ct);
             Assert.Equal(child.Id, found.Id); Assert.Equal(parent.Id, found.ParentCollectionId);
+            Assert.Equal("retained", Assert.Single(found.Tags));
         }
         finally { Cleanup(path); }
     }
@@ -152,6 +161,37 @@ public sealed class StorageAuditRegressionTests
             await Task.WhenAll(
                 Task.Run(async () => { for (var version = 1; version <= 40; version++) await store.UpsertDocumentAsync(Version(version, id), ct); }, ct),
                 Task.Run(async () => { for (var read = 0; read < 120; read++) { var document = (await store.GetDocumentAsync(id, ct))!; Assert.Equal(document.Title, Assert.Single(document.Tags)); Assert.Equal(decimal.Parse(document.Title, System.Globalization.CultureInfo.InvariantCulture), document.Values["amount"].Decimal!.Value); } }, ct));
+        }
+        finally { Cleanup(path); }
+    }
+
+
+    [Fact]
+    public async Task Conditional_lexical_replay_preserves_newer_documents_and_collection_metadata()
+    {
+        var path = NewPath(); var ct = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var provider = Build(path);
+            var (store, kb, collection, schema) = await SeedAsync(provider, ct);
+            var storage = provider.GetRequiredService<IKnowledgeStorageProvider>();
+            var replay = Assert.IsAssignableFrom<IKnowledgeAtomicLexicalRebuildStorage>(storage);
+            var id = await store.UpsertDocumentAsync(Input(kb.Id, collection.Id, schema.Id, "olderword", 1m), ct);
+            var oldDocument = (await storage.GetDocumentAsync(id, ct))!;
+            await store.UpsertDocumentAsync(Input(kb.Id, collection.Id, schema.Id, "newerword", 2m) with { Id = id }, ct);
+            // This is the deterministic interleaving of a paused initializer and a completed atomic writer.
+            Assert.False(await replay.TryReplaceDocumentLexicalAsync(oldDocument, [], ct));
+            var hits = await store.SearchAsync(KnowledgeSearchQuery.Create(kb.Id, "newerword").Lexical(KnowledgeSearchField.Title()), ct);
+            Assert.Equal(id, Assert.Single(hits).DocumentId);
+
+            var oldCollection = Assert.Single(await storage.GetCollectionsAsync(kb.Id, ct));
+            await provider.GetRequiredService<IKnowledgeCatalog>().UpsertCollectionAsync(oldCollection with { Title = "new collection", Tags = ["new tag"] }, ct);
+            Assert.False(await replay.TryReplaceCollectionLexicalAsync(oldCollection, [], ct));
+            var currentCollection = Assert.Single(await storage.GetCollectionsAsync(kb.Id, ct));
+            Assert.True(await replay.TryReplaceCollectionLexicalAsync(currentCollection, [], ct));
+
+            await store.DeleteDocumentAsync(id, ct);
+            Assert.False(await replay.TryReplaceDocumentLexicalAsync(oldDocument, [], ct));
         }
         finally { Cleanup(path); }
     }

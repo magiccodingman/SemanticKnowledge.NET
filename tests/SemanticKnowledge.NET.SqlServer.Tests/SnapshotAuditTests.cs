@@ -116,6 +116,56 @@ public sealed class SnapshotAuditTests
         await store.ResetAsync(ct);
     }
 
+    [Fact]
+    public async Task Concurrent_snapshots_cannot_claim_the_same_new_document_id_in_different_collections()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var root = CreateProvider();
+        var store = root.GetRequiredService<ISemanticKnowledgeStore>();
+        await store.InitializeAsync(ct);
+        var kb = await store.GetOrCreateKnowledgeBaseAsync("Snapshot ID race", cancellationToken: ct);
+        var schema = Schema();
+        await store.EnsureSchemaAsync(schema, ct);
+        var firstCollection = await store.GetOrCreateCollectionAsync(kb.Id, "First", defaultSchemaId: schema.Id, cancellationToken: ct);
+        var secondCollection = await store.GetOrCreateCollectionAsync(kb.Id, "Second", defaultSchemaId: schema.Id, cancellationToken: ct);
+        var snapshots = root.GetRequiredService<IKnowledgeCollectionSnapshotProvider>();
+        var first = await snapshots.BeginCollectionSnapshotAsync(kb.Id, firstCollection.Id, schema.Id, "first", ct);
+        var second = await snapshots.BeginCollectionSnapshotAsync(kb.Id, secondCollection.Id, schema.Id, "second", ct);
+        var sharedId = Guid.NewGuid();
+        foreach (var snapshot in new[] { first, second })
+            await snapshots.StageCollectionSnapshotDocumentAsync(snapshot, new KnowledgePreparedSnapshotDocument
+            {
+                Document = new KnowledgeDocumentRecord
+                {
+                    Id = sharedId, ExternalId = "claimed", KnowledgeBaseId = kb.Id,
+                    CollectionId = snapshot.CollectionId, SchemaId = schema.Id, Title = snapshot.SourceRevision
+                }
+            }, ct);
+
+        var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<(KnowledgeCollectionSnapshotHandle Snapshot, Exception? Failure)> PublishAsync(KnowledgeCollectionSnapshotHandle snapshot)
+        {
+            await start.Task;
+            try
+            {
+                await snapshots.PublishCollectionSnapshotAsync(snapshot, ct);
+                return (snapshot, null);
+            }
+            catch (Exception failure) { return (snapshot, failure); }
+        }
+        var publishing = new[] { PublishAsync(first), PublishAsync(second) };
+        start.SetResult(true);
+        var results = await Task.WhenAll(publishing);
+        var winner = Assert.Single(results.Where(result => result.Failure is null)).Snapshot;
+        var loser = Assert.Single(results.Where(result => result.Failure is not null)).Snapshot;
+        var document = await store.GetDocumentAsync(sharedId, ct);
+        Assert.Equal(winner.CollectionId, document!.CollectionId);
+        Assert.Equal(winner.SourceRevision, document.Title);
+        await snapshots.AbortCollectionSnapshotAsync(loser, ct);
+        Assert.Null((await snapshots.GetCollectionSnapshotStateAsync(loser.CollectionId, ct))!.ActiveSnapshotId);
+        await store.ResetAsync(ct);
+    }
+
     private static ServiceProvider CreateProvider()
     {
         var connectionString = Environment.GetEnvironmentVariable("SEMANTIC_KNOWLEDGE_SQLSERVER");

@@ -7,7 +7,7 @@ namespace SemanticKnowledge.Sqlite;
 
 internal sealed class SqliteKnowledgeStorageProvider(
     SemanticKnowledgeSqliteOptions options,
-    SqliteVecSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage
+    SqliteVecSemanticSearch semanticSearch) : IKnowledgeStorageProvider, IKnowledgeAtomicDocumentStorage, IKnowledgeAtomicResetStorage, IKnowledgeAtomicLexicalRebuildStorage
 {
     private const int EngineVersion = 1;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -240,11 +240,13 @@ internal sealed class SqliteKnowledgeStorageProvider(
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (SqliteTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
+        var previousCollection = await LockDocumentScopeAsync(connection, (SqliteTransaction)transaction, document.Id, document.CollectionId, document.KnowledgeBaseId, document.SchemaId, cancellationToken).ConfigureAwait(false);
         await using (var command = connection.CreateCommand())
         {
             command.Transaction = (SqliteTransaction)transaction;
-            command.CommandText = "INSERT INTO sk_documents(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES($id,$external,$kb,$collection,$schema,$title,$description,$hash) ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id,knowledge_base_id=excluded.knowledge_base_id,collection_id=excluded.collection_id,schema_id=excluded.schema_id,title=excluded.title,description=excluded.description,source_hash=excluded.source_hash";
+            command.CommandText = previousCollection is null
+                ? "INSERT INTO sk_documents(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES($id,$external,$kb,$collection,$schema,$title,$description,$hash)"
+                : "UPDATE sk_documents SET external_id=$external,knowledge_base_id=$kb,collection_id=$collection,schema_id=$schema,title=$title,description=$description,source_hash=$hash WHERE id=$id";
             AddGuid(command, "$id", document.Id); command.Parameters.AddWithValue("$external", (object?)document.ExternalId ?? DBNull.Value); AddGuid(command, "$kb", document.KnowledgeBaseId); AddGuid(command, "$collection", document.CollectionId); AddGuid(command, "$schema", document.SchemaId); command.Parameters.AddWithValue("$title", document.Title); command.Parameters.AddWithValue("$description", document.Description); command.Parameters.AddWithValue("$hash", (object?)document.SourceHash ?? DBNull.Value);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -273,6 +275,27 @@ internal sealed class SqliteKnowledgeStorageProvider(
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsAsync(Guid? knowledgeBaseId = null, CancellationToken cancellationToken = default)
         => ReadDocumentsInScopeAsync(knowledgeBaseId, null, cancellationToken);
+
+    public async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetSynchronizationDocumentsAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+    {
+        if (knowledgeBaseId == Guid.Empty || collectionId == Guid.Empty) throw new ArgumentException("KnowledgeBase and Collection IDs are required.");
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM sk_documents WHERE knowledge_base_id=$kb AND collection_id=$collection ORDER BY id";
+        command.Parameters.AddWithValue("$kb", knowledgeBaseId.ToString("D"));
+        command.Parameters.AddWithValue("$collection", collectionId.ToString("D"));
+        var documents = new List<KnowledgeDocumentRecord>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            documents.Add(new KnowledgeDocumentRecord
+            {
+                Id = Guid.Parse(reader.GetString(0)), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1),
+                KnowledgeBaseId = Guid.Parse(reader.GetString(2)), CollectionId = Guid.Parse(reader.GetString(3)), SchemaId = Guid.Parse(reader.GetString(4)),
+                Title = reader.GetString(5), Description = reader.GetString(6),
+                SourceHash = reader.IsDBNull(7) ? null : reader.GetString(7)
+            });
+        return documents;
+    }
 
     public Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
     {
@@ -325,7 +348,7 @@ internal sealed class SqliteKnowledgeStorageProvider(
         var hits = new List<KnowledgeSearchHit>(search.Results.Count);
         foreach (var result in search.Results)
         {
-            var document = await ReadDocumentAsync(connection, result.Item, cancellationToken).ConfigureAwait(false); if (document is null) continue;
+            var document = await ReadDocumentAsync(connection, result.Item, cancellationToken, includeValues: false).ConfigureAwait(false); if (document is null || document.KnowledgeBaseId != request.KnowledgeBaseId || (collectionIds.Length > 0 && !request.IncludeDescendants && !collectionIds.Contains(document.CollectionId))) continue;
             var matches = result.Fields.SelectMany(field => field.Matches.Select(match => new KnowledgeMatchedChunk { FieldKey = field.Name, RawSimilarity = match.RawSimilarity, AdjustedSimilarity = match.AdjustedSimilarity, TokenCount = match.Embedding.Source.TokenCount, CharacterRange = match.Embedding.Source.CharacterRange, Text = request.Include == KnowledgeResultInclude.MetadataOnly ? null : match.Embedding.Text })).ToArray();
             hits.Add(new KnowledgeSearchHit { DocumentId = document.Id, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Score = result.Score, Title = document.Title, Description = document.Description, Tags = document.Tags, Matches = matches, Scoring = result.Scoring });
         }
@@ -341,13 +364,106 @@ internal sealed class SqliteKnowledgeStorageProvider(
     private async Task DeleteDocumentCoreAsync(Guid documentId, bool includeLexical, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await LockDocumentScopeAsync(connection, (SqliteTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false);
+        if (await LockDocumentScopeAsync(connection, (SqliteTransaction)transaction, documentId, null, null, null, cancellationToken).ConfigureAwait(false) is null) return;
         await DeleteSemanticRowsAsync(connection, (SqliteTransaction)transaction, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, (SqliteTransaction)transaction, "DELETE FROM sk_documents WHERE id=$id", cancellationToken, ("$id", documentId.ToString("D"))).ConfigureAwait(false);
         if (includeLexical)
             await SqliteAdvancedKnowledgeSearchProvider.DeleteSourcesInTransactionAsync(connection, (SqliteTransaction)transaction, string.Empty, documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
+
+
+    public async Task<bool> TryReplaceDocumentLexicalAsync(KnowledgeDocumentRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.CollectionId, expected.KnowledgeBaseId, false, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadDocumentCoreAsync(connection, transaction, expected.Id, cancellationToken, includeValues: true).ConfigureAwait(false);
+        if (current is null || !SameCanonicalDocument(current, expected))
+            return false;
+        await SqliteAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, string.Empty, expected.Id, SemanticEntityKind.Document, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> TryReplaceCollectionLexicalAsync(KnowledgeCollectionRecord expected, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(sources);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await TryLockCollectionForLexicalReplayAsync(connection, transaction, expected.Id, expected.KnowledgeBaseId, true, cancellationToken).ConfigureAwait(false))
+            return false;
+        var current = await ReadCollectionCoreAsync(connection, transaction, expected.Id, cancellationToken).ConfigureAwait(false);
+        if (current is null || current.KnowledgeBaseId != expected.KnowledgeBaseId ||
+            current.ParentCollectionId != expected.ParentCollectionId || current.DefaultSchemaId != expected.DefaultSchemaId ||
+            current.ExternalId != expected.ExternalId || current.Title != expected.Title || current.Description != expected.Description ||
+            !new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags))
+            return false;
+        await SqliteAdvancedKnowledgeSearchProvider.UpsertSourcesInTransactionAsync(connection, transaction, string.Empty, expected.Id, SemanticEntityKind.Collection, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static async Task<bool> TryLockCollectionForLexicalReplayAsync(SqliteConnection connection, SqliteTransaction transaction, Guid collectionId, Guid knowledgeBaseId, bool lockKnowledgeBase, CancellationToken cancellationToken)
+    {
+        // Catalog changes lock KnowledgeBase then Collection; documents and snapshot publication only require Collection.
+        if (lockKnowledgeBase)
+        {
+            await using var knowledgeBase = connection.CreateCommand();
+            knowledgeBase.Transaction = transaction;
+            knowledgeBase.CommandText = "SELECT id FROM sk_knowledge_bases WHERE id=$id";
+            knowledgeBase.Parameters.AddWithValue("$id", knowledgeBaseId.ToString("D"));
+            if (await knowledgeBase.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null or DBNull)
+                return false;
+        }
+        await using var collection = connection.CreateCommand();
+        collection.Transaction = transaction;
+        collection.CommandText = "SELECT knowledge_base_id FROM sk_collections WHERE id=$id";
+        collection.Parameters.AddWithValue("$id", collectionId.ToString("D"));
+        var owner = await collection.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return owner is not null and not DBNull && Guid.Parse(Convert.ToString(owner, System.Globalization.CultureInfo.InvariantCulture)!) == knowledgeBaseId;
+    }
+
+    private static async Task<KnowledgeCollectionRecord?> ReadCollectionCoreAsync(SqliteConnection connection, SqliteTransaction transaction, Guid collectionId, CancellationToken cancellationToken)
+    {
+        KnowledgeCollectionRecord current;
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT knowledge_base_id,parent_collection_id,default_schema_id,external_id,title,description FROM sk_collections WHERE id=$id";
+        command.Parameters.AddWithValue("$id", collectionId.ToString("D"));
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            current = new KnowledgeCollectionRecord
+            {
+                Id = collectionId, KnowledgeBaseId = Guid.Parse(reader.GetString(0)),
+                ParentCollectionId = reader.IsDBNull(1) ? null : Guid.Parse(reader.GetString(1)),
+                DefaultSchemaId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2)),
+                ExternalId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                Title = reader.GetString(4), Description = reader.GetString(5)
+            };
+        }
+        var tags = new List<string>();
+        await using var tagCommand = connection.CreateCommand();
+        tagCommand.Transaction = transaction;
+        tagCommand.CommandText = "SELECT tag FROM sk_collection_tags WHERE collection_id=$id ORDER BY tag";
+        tagCommand.Parameters.AddWithValue("$id", collectionId.ToString("D"));
+        await using (var reader = await tagCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) tags.Add(reader.GetString(0));
+        return current with { Tags = tags };
+    }
+
+    private static bool SameCanonicalDocument(KnowledgeDocumentRecord current, KnowledgeDocumentRecord expected)
+        => current.KnowledgeBaseId == expected.KnowledgeBaseId && current.CollectionId == expected.CollectionId &&
+           current.SchemaId == expected.SchemaId && current.ExternalId == expected.ExternalId &&
+           current.SourceHash == expected.SourceHash && current.Title == expected.Title && current.Description == expected.Description &&
+           new HashSet<string>(current.Tags, StringComparer.Ordinal).SetEquals(expected.Tags) &&
+           current.Values.Count == expected.Values.Count &&
+           expected.Values.All(pair => current.Values.TryGetValue(pair.Key, out var value) && value == pair.Value);
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
@@ -452,6 +568,11 @@ internal sealed class SqliteKnowledgeStorageProvider(
     private static async Task<KnowledgeDocumentRecord?> ReadDocumentAsync(SqliteConnection connection, Guid id, CancellationToken cancellationToken, bool includeValues = true)
     {
         await using var transaction = connection.BeginTransaction(deferred: true);
+        return await ReadDocumentCoreAsync(connection, transaction, id, cancellationToken, includeValues).ConfigureAwait(false);
+    }
+
+    private static async Task<KnowledgeDocumentRecord?> ReadDocumentCoreAsync(SqliteConnection connection, SqliteTransaction transaction, Guid id, CancellationToken cancellationToken, bool includeValues)
+    {
         await using var command = connection.CreateCommand(); command.Transaction = transaction; command.CommandText = "SELECT external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash FROM sk_documents WHERE id=$id"; AddGuid(command, "$id", id); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
         var external = reader.IsDBNull(0) ? null : reader.GetString(0); var kb = Guid.Parse(reader.GetString(1)); var collection = Guid.Parse(reader.GetString(2)); var schema = Guid.Parse(reader.GetString(3)); var title = reader.GetString(4); var description = reader.GetString(5); var hash = reader.IsDBNull(6) ? null : reader.GetString(6); await reader.DisposeAsync().ConfigureAwait(false);
         var tags = new List<string>(); await using (var tagsCommand = connection.CreateCommand()) { tagsCommand.Transaction = transaction; tagsCommand.CommandText = "SELECT tag FROM sk_document_tags WHERE document_id=$id ORDER BY tag"; AddGuid(tagsCommand, "$id", id); await using var r = await tagsCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await r.ReadAsync(cancellationToken).ConfigureAwait(false)) tags.Add(r.GetString(0)); }
@@ -462,11 +583,11 @@ internal sealed class SqliteKnowledgeStorageProvider(
     private static KnowledgeValue ReadValue(SqliteDataReader reader) => (KnowledgeFieldType)reader.GetInt32(1) switch
     {
         KnowledgeFieldType.Text => KnowledgeValue.From(reader.IsDBNull(2) ? null : reader.GetString(2)),
-        KnowledgeFieldType.Int64 => KnowledgeValue.From(reader.GetInt64(3)),
+        KnowledgeFieldType.Int64 => reader.IsDBNull(3) ? new KnowledgeValue { Type = KnowledgeFieldType.Int64 } : KnowledgeValue.From(reader.GetInt64(3)),
         KnowledgeFieldType.Decimal => reader.IsDBNull(8) ? reader.IsDBNull(4) ? new KnowledgeValue { Type = KnowledgeFieldType.Decimal } : KnowledgeValue.From((decimal)reader.GetDouble(4)) : KnowledgeValue.From(KnowledgeDecimalEncoding.Parse(reader.GetString(8))),
-        KnowledgeFieldType.Boolean => KnowledgeValue.From(reader.GetInt32(5) != 0),
-        KnowledgeFieldType.DateTimeOffset => KnowledgeValue.From(DateTimeOffset.Parse(reader.GetString(6), System.Globalization.CultureInfo.InvariantCulture)),
-        KnowledgeFieldType.Guid => KnowledgeValue.From(Guid.Parse(reader.GetString(7))),
+        KnowledgeFieldType.Boolean => reader.IsDBNull(5) ? new KnowledgeValue { Type = KnowledgeFieldType.Boolean } : KnowledgeValue.From(reader.GetInt32(5) != 0),
+        KnowledgeFieldType.DateTimeOffset => reader.IsDBNull(6) ? new KnowledgeValue { Type = KnowledgeFieldType.DateTimeOffset } : KnowledgeValue.From(DateTimeOffset.Parse(reader.GetString(6), System.Globalization.CultureInfo.InvariantCulture)),
+        KnowledgeFieldType.Guid => reader.IsDBNull(7) ? new KnowledgeValue { Type = KnowledgeFieldType.Guid } : KnowledgeValue.From(Guid.Parse(reader.GetString(7))),
         var type => throw new InvalidOperationException($"Unsupported stored value type {type}.")
     };
 
@@ -488,9 +609,12 @@ internal sealed class SqliteKnowledgeStorageProvider(
         await using var command = connection.CreateCommand(); command.Transaction = transaction; command.CommandText = externalId is null ? "SELECT id,external_id,title,description FROM sk_knowledge_bases WHERE title=$title LIMIT 1" : "SELECT id,external_id,title,description FROM sk_knowledge_bases WHERE external_id=$external LIMIT 1"; command.Parameters.AddWithValue("$title", title.Trim()); command.Parameters.AddWithValue("$external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeBaseRecord { Id = Guid.Parse(reader.GetString(0)), ExternalId = reader.IsDBNull(1) ? null : reader.GetString(1), Title = reader.GetString(2), Description = reader.GetString(3) } : null;
     }
 
-    private static async Task<KnowledgeCollectionRecord?> FindCollectionAsync(SqliteConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, SqliteTransaction? transaction = null)
+    private static async Task<KnowledgeCollectionRecord?> FindCollectionAsync(SqliteConnection connection, Guid kb, string title, Guid? parent, string? externalId, CancellationToken cancellationToken, SqliteTransaction transaction)
     {
-        await using var command = connection.CreateCommand(); command.Transaction = transaction; command.CommandText = externalId is null ? "SELECT id,default_schema_id,external_id,title,description,parent_collection_id FROM sk_collections WHERE knowledge_base_id=$kb AND title=$title AND (($parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=$parent) LIMIT 1" : "SELECT id,default_schema_id,external_id,title,description,parent_collection_id FROM sk_collections WHERE knowledge_base_id=$kb AND external_id=$external LIMIT 1"; AddGuid(command, "$kb", kb); command.Parameters.AddWithValue("$title", title.Trim()); AddNullableGuid(command, "$parent", parent); command.Parameters.AddWithValue("$external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new KnowledgeCollectionRecord { Id = Guid.Parse(reader.GetString(0)), KnowledgeBaseId = kb, ParentCollectionId = ReadNullableGuid(reader, 5), DefaultSchemaId = ReadNullableGuid(reader, 1), ExternalId = reader.IsDBNull(2) ? null : reader.GetString(2), Title = reader.GetString(3), Description = reader.GetString(4) } : null;
+        await using var command = connection.CreateCommand(); command.Transaction = transaction; command.CommandText = externalId is null ? "SELECT id FROM sk_collections WHERE knowledge_base_id=$kb AND title=$title AND (($parent IS NULL AND parent_collection_id IS NULL) OR parent_collection_id=$parent) LIMIT 1" : "SELECT id FROM sk_collections WHERE knowledge_base_id=$kb AND external_id=$external LIMIT 1"; AddGuid(command, "$kb", kb); command.Parameters.AddWithValue("$title", title.Trim()); AddNullableGuid(command, "$parent", parent); command.Parameters.AddWithValue("$external", (object?)externalId ?? DBNull.Value); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var collectionId = Guid.Parse(reader.GetString(0));
+        await reader.DisposeAsync().ConfigureAwait(false);
+        return await ReadCollectionCoreAsync(connection, transaction, collectionId, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<IReadOnlyList<string>> ReadCollectionTagsAsync(SqliteConnection connection, Guid collectionId, CancellationToken cancellationToken)

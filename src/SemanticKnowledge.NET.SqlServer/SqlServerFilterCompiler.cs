@@ -87,7 +87,7 @@ internal static class SqlServerFilterCompiler
             var direction = op is KnowledgeFilterOperator.LessThan or KnowledgeFilterOperator.LessThanOrEqual ? "<" : ">";
             return $"({left}{direction}{right} OR ({equal} AND DATALENGTH({left}) {Operator(op)} DATALENGTH({right})))";
         }
-        if (value.Type == KnowledgeFieldType.Guid)
+        if (value.Type == KnowledgeFieldType.Guid && op != KnowledgeFilterOperator.Equal)
             return $"CONVERT(char(36),{column}) COLLATE Latin1_General_100_BIN2 {Operator(op)} CONVERT(char(36),{parameter}) COLLATE Latin1_General_100_BIN2";
         if (value.Type == KnowledgeFieldType.Decimal)
             return $"{column} COLLATE Latin1_General_100_BIN2 {Operator(op)} {parameter} COLLATE Latin1_General_100_BIN2";
