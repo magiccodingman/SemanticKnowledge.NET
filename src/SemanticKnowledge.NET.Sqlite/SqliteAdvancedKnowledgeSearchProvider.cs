@@ -8,10 +8,12 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
     SemanticKnowledgeOptions storeOptions,
     SemanticKnowledgeSqliteOptions options,
     SqliteVecSemanticSearch semanticSearch,
-    SqliteFts5LexicalSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider
+    SqliteFts5LexicalSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider, IKnowledgeTransactionalLexicalProvider, IKnowledgeLexicalIndexLifecycle
 {
     private const string LexicalTable = "sk_lexical_sources_fts";
     public string ProviderName => "SQLite FTS5 BM25";
+
+    private const string IndexStateTable = "sk_lexical_index_state";
 
     public async Task<bool> InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -37,16 +39,33 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
                 """;
             await create.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        return missing;
+        await using (var state = connection.CreateCommand())
+        {
+            state.CommandText = $"CREATE TABLE IF NOT EXISTS {IndexStateTable}(singleton INTEGER PRIMARY KEY CHECK(singleton=1), ready INTEGER NOT NULL CHECK(ready IN (0,1))); INSERT OR IGNORE INTO {IndexStateTable}(singleton,ready) VALUES(1,0);";
+            await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (missing)
+            {
+                state.CommandText = $"UPDATE {IndexStateTable} SET ready=0 WHERE singleton=1";
+                await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            state.CommandText = $"SELECT ready FROM {IndexStateTable} WHERE singleton=1";
+            return Convert.ToInt32(await state.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 1;
+        }
     }
 
     public async Task UpsertSourcesAsync(Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await UpsertSourcesInTransactionAsync(connection, transaction, string.Empty, itemId, kind, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task UpsertSourcesInTransactionAsync(SqliteConnection connection, SqliteTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken)
+    {
         await using (var delete = connection.CreateCommand())
         {
-            delete.Transaction = (SqliteTransaction)transaction;
+            delete.Transaction = transaction;
             delete.CommandText = $"DELETE FROM {LexicalTable} WHERE item_id=$item AND entity_kind=$kind";
             delete.Parameters.AddWithValue("$item", itemId.ToString("D"));
             delete.Parameters.AddWithValue("$kind", (int)kind);
@@ -55,7 +74,7 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
         foreach (var source in sources)
         {
             await using var insert = connection.CreateCommand();
-            insert.Transaction = (SqliteTransaction)transaction;
+            insert.Transaction = transaction;
             insert.CommandText = $"INSERT INTO {LexicalTable}(item_id,entity_kind,knowledge_base_id,collection_id,document_id,field_key,text_value) VALUES($item,$kind,$kb,$collection,$document,$field,$text)";
             insert.Parameters.AddWithValue("$item", source.ItemId.ToString("D"));
             insert.Parameters.AddWithValue("$kind", (int)source.EntityKind);
@@ -66,22 +85,38 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
             insert.Parameters.AddWithValue("$text", source.Text);
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteSourcesAsync(Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await DeleteSourcesInTransactionAsync(connection, transaction, string.Empty, itemId, kind, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task DeleteSourcesInTransactionAsync(SqliteConnection connection, SqliteTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken)
+    {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = $"DELETE FROM {LexicalTable} WHERE item_id=$item AND entity_kind=$kind";
-        command.Parameters.AddWithValue("$item", itemId.ToString("D")); command.Parameters.AddWithValue("$kind", (int)kind);
+        command.Parameters.AddWithValue("$item", itemId.ToString("D"));
+        command.Parameters.AddWithValue("$kind", (int)kind);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task CompleteRebuildAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"UPDATE {IndexStateTable} SET ready=1 WHERE singleton=1";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand(); command.CommandText = $"DROP TABLE IF EXISTS {LexicalTable}";
+        await using var command = connection.CreateCommand(); command.CommandText = $"DROP TABLE IF EXISTS {LexicalTable}; DROP TABLE IF EXISTS {IndexStateTable};";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -203,7 +238,7 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
             StageName = stage.Name,
             Kind = SearchRetrievalKind.Lexical,
             Weight = stage.Weight,
-            Candidates = fieldFused.Select(item => new SearchStageCandidate<Guid>
+            Candidates = fieldFused.Take(stageCount).Select(item => new SearchStageCandidate<Guid>
             {
                 Item = item.Item,
                 RawScore = item.Score,
@@ -215,7 +250,7 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
     private async Task<IReadOnlyList<Guid>> ResolveCollectionsAsync(SqliteConnection connection, KnowledgeSearchQuery query, QueryEmbedding? semanticQuery, Metadata metadata, CancellationToken cancellationToken)
     {
         if (query.Mode == KnowledgeSearchMode.Global) return Array.Empty<Guid>();
-        if (query.Mode == KnowledgeSearchMode.Scoped) return query.CollectionIds;
+        if (query.CollectionIds.Count > 0 || query.Mode == KnowledgeSearchMode.Scoped) return query.CollectionIds;
         var ids = new HashSet<Guid>();
         if (semanticQuery is not null)
         {
@@ -273,8 +308,8 @@ internal sealed class SqliteAdvancedKnowledgeSearchProvider(
         var ps = new List<SqliteParameter>(); parameters = ps; if (collections.Count == 0) return string.Empty;
         var names = new List<string>(); for (var i = 0; i < collections.Count; i++) { var name = $"$sk_c{i}"; names.Add(name); ps.Add(new SqliteParameter(name, collections[i].ToString("D"))); }
         if (!descendants) return $" AND d.collection_id IN ({string.Join(',', names)})";
-        var seeds = string.Join(" UNION ALL ", names.Select(name => $"SELECT {name}"));
-        return $" AND d.collection_id IN (WITH RECURSIVE sk_scope(id) AS ({seeds} UNION ALL SELECT c.id FROM sk_collections c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT id FROM sk_scope)";
+        var seeds = string.Join(" UNION ", names.Select(name => $"SELECT {name}"));
+        return $" AND d.collection_id IN (WITH RECURSIVE sk_scope(id) AS ({seeds} UNION SELECT c.id FROM sk_collections c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT id FROM sk_scope)";
     }
 
     private async Task<Metadata> ReadMetadataAsync(SqliteConnection connection, CancellationToken cancellationToken)

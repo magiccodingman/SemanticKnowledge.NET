@@ -8,10 +8,12 @@ internal sealed class PostgreSqlAdvancedKnowledgeSearchProvider(
     SemanticKnowledgePostgreSqlOptions options,
     NpgsqlDataSource dataSource,
     PgVectorSemanticSearch semanticSearch,
-    PgVectorLexicalSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider
+    PgVectorLexicalSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider, IKnowledgeTransactionalLexicalProvider, IKnowledgeLexicalIndexLifecycle
 {
     private const string LexicalTable = "sk_lexical_sources";
     public string ProviderName => "PostgreSQL Full-Text Search";
+
+    private const string IndexStateTable = "sk_lexical_index_state";
 
     public async Task<bool> InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -40,32 +42,67 @@ internal sealed class PostgreSqlAdvancedKnowledgeSearchProvider(
                 """, connection);
             await create.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        return missing;
+        await using (var state = new NpgsqlCommand($"CREATE TABLE IF NOT EXISTS {Q(IndexStateTable)}(singleton integer PRIMARY KEY CHECK(singleton=1), ready integer NOT NULL CHECK(ready IN (0,1))); INSERT INTO {Q(IndexStateTable)}(singleton,ready) VALUES(1,0) ON CONFLICT DO NOTHING;", connection))
+        {
+            await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (missing)
+            {
+                state.CommandText = $"UPDATE {Q(IndexStateTable)} SET ready=0 WHERE singleton=1";
+                await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            state.CommandText = $"SELECT ready FROM {Q(IndexStateTable)} WHERE singleton=1";
+            return Convert.ToInt32(await state.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 1;
+        }
     }
 
     public async Task UpsertSourcesAsync(Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var delete = new NpgsqlCommand($"DELETE FROM {Q(LexicalTable)} WHERE item_id=@item AND entity_kind=@kind", connection, transaction))
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (NpgsqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, itemId, kind, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task UpsertSourcesInTransactionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken)
+    {
+        var table = $"{QI(schema)}.{QI(LexicalTable)}";
+        await using (var delete = new NpgsqlCommand($"DELETE FROM {table} WHERE item_id=@item AND entity_kind=@kind", connection, transaction))
         { delete.Parameters.AddWithValue("item", itemId); delete.Parameters.AddWithValue("kind", (int)kind); await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
         foreach (var source in sources)
         {
-            await using var insert = new NpgsqlCommand($"INSERT INTO {Q(LexicalTable)}(id,item_id,entity_kind,knowledge_base_id,collection_id,document_id,field_id,field_key,text_value) VALUES(@id,@item,@kind,@kb,@collection,@document,@fieldId,@fieldKey,@text)", connection, transaction);
+            await using var insert = new NpgsqlCommand($"INSERT INTO {table}(id,item_id,entity_kind,knowledge_base_id,collection_id,document_id,field_id,field_key,text_value) VALUES(@id,@item,@kind,@kb,@collection,@document,@fieldId,@fieldKey,@text)", connection, transaction);
             insert.Parameters.AddWithValue("id", source.Id); insert.Parameters.AddWithValue("item", source.ItemId); insert.Parameters.AddWithValue("kind", (int)source.EntityKind); insert.Parameters.AddWithValue("kb", source.KnowledgeBaseId); insert.Parameters.AddWithValue("collection", source.CollectionId); insert.Parameters.AddWithValue("document", (object?)source.DocumentId ?? DBNull.Value); insert.Parameters.AddWithValue("fieldId", source.FieldId); insert.Parameters.AddWithValue("fieldKey", source.FieldKey); insert.Parameters.AddWithValue("text", source.Text);
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteSourcesAsync(Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var command = new NpgsqlCommand($"DELETE FROM {Q(LexicalTable)} WHERE item_id=@item AND entity_kind=@kind", connection);
-        command.Parameters.AddWithValue("item", itemId); command.Parameters.AddWithValue("kind", (int)kind); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = (NpgsqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await DeleteSourcesInTransactionAsync(connection, transaction, options.Schema, itemId, kind, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task DeleteSourcesInTransactionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken)
+    {
+        var table = $"{QI(schema)}.{QI(LexicalTable)}";
+        await using var command = new NpgsqlCommand($"DELETE FROM {table} WHERE item_id=@item AND entity_kind=@kind", connection, transaction);
+        command.Parameters.AddWithValue("item", itemId);
+        command.Parameters.AddWithValue("kind", (int)kind);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task CompleteRebuildAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand($"UPDATE {Q(IndexStateTable)} SET ready=1 WHERE singleton=1", connection);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var command = new NpgsqlCommand($"DROP TABLE IF EXISTS {Q(LexicalTable)}", connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false); await using var command = new NpgsqlCommand($"DROP TABLE IF EXISTS {Q(LexicalTable)}; DROP TABLE IF EXISTS {Q(IndexStateTable)};", connection); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<KnowledgeAdvancedSearchCandidate>> SearchAsync(KnowledgeSearchQuery query, QueryEmbedding? semanticQuery, CancellationToken cancellationToken = default)
@@ -127,13 +164,13 @@ internal sealed class PostgreSqlAdvancedKnowledgeSearchProvider(
         }
         if (fieldRankings.Count == 0) return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = Array.Empty<SearchStageCandidate<Guid>>() };
         var fused = SearchRankFusion.Fuse(fieldRankings, new SearchFusionOptions { RankConstant = query.FusionRankConstant });
-        return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = fused.Select(item => new SearchStageCandidate<Guid> { Item = item.Item, RawScore = item.Score, LexicalFields = item.Contributions.SelectMany(contribution => contribution.LexicalFields ?? Array.Empty<LexicalFieldMatch>()).ToArray() }).ToArray() };
+        return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = fused.Take(stageCount).Select(item => new SearchStageCandidate<Guid> { Item = item.Item, RawScore = item.Score, LexicalFields = item.Contributions.SelectMany(contribution => contribution.LexicalFields ?? Array.Empty<LexicalFieldMatch>()).ToArray() }).ToArray() };
     }
 
     private async Task<IReadOnlyList<Guid>> ResolveCollectionsAsync(NpgsqlConnection connection, KnowledgeSearchQuery query, QueryEmbedding? semanticQuery, Metadata metadata, CancellationToken cancellationToken)
     {
         if (query.Mode == KnowledgeSearchMode.Global) return Array.Empty<Guid>();
-        if (query.Mode == KnowledgeSearchMode.Scoped) return query.CollectionIds;
+        if (query.CollectionIds.Count > 0 || query.Mode == KnowledgeSearchMode.Scoped) return query.CollectionIds;
         var ids = new HashSet<Guid>();
         if (semanticQuery is not null)
         {
@@ -165,7 +202,7 @@ internal sealed class PostgreSqlAdvancedKnowledgeSearchProvider(
     {
         var ps = new List<NpgsqlParameter>(); parameters = ps; if (collections.Count == 0) return string.Empty; var names = new List<string>(); for (var i = 0; i < collections.Count; i++) { var name = $"sk_c{i}"; names.Add("@" + name); ps.Add(new NpgsqlParameter(name, collections[i])); }
         if (!descendants) return $" AND d.collection_id IN ({string.Join(',', names)})";
-        var seeds = string.Join(" UNION ALL ", names.Select(name => $"SELECT {name}::uuid")); return $" AND d.collection_id IN (WITH RECURSIVE sk_scope(id) AS ({seeds} UNION ALL SELECT c.id FROM {Q("sk_collections")} c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT id FROM sk_scope)";
+        var seeds = string.Join(" UNION ", names.Select(name => $"SELECT {name}::uuid")); return $" AND d.collection_id IN (WITH RECURSIVE sk_scope(id) AS ({seeds} UNION SELECT c.id FROM {Q("sk_collections")} c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT id FROM sk_scope)";
     }
 
     private async Task<Metadata> ReadMetadataAsync(NpgsqlConnection connection, CancellationToken cancellationToken)

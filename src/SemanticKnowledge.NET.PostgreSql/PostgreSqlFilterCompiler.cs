@@ -9,7 +9,8 @@ internal static class PostgreSqlFilterCompiler
     public static PostgreSqlCompiledFilter Compile(KnowledgeFilter? filter)
     {
         if (filter is null) return new PostgreSqlCompiledFilter("TRUE", Array.Empty<NpgsqlParameter>());
-        var parameters = new List<NpgsqlParameter>(); var state = new ParameterState();
+        var parameters = new List<NpgsqlParameter>();
+        var state = new ParameterState();
         return new PostgreSqlCompiledFilter(CompileNode(filter, parameters, state), parameters);
     }
 
@@ -25,53 +26,83 @@ internal static class PostgreSqlFilterCompiler
     private static string Join(IReadOnlyList<KnowledgeFilter> filters, string op, List<NpgsqlParameter> parameters, ParameterState state)
     {
         if (filters.Count == 0) return op == "AND" ? "TRUE" : "FALSE";
-        var parts = new string[filters.Count]; for (var i = 0; i < filters.Count; i++) parts[i] = CompileNode(filters[i], parameters, state);
-        return "(" + string.Join($" {op} ", parts) + ")";
+        return "(" + string.Join($" {op} ", filters.Select(filter => CompileNode(filter, parameters, state))) + ")";
     }
 
     private static string CompileComparison(KnowledgeComparisonFilter filter, List<NpgsqlParameter> parameters, ParameterState state)
     {
+        var fieldKey = KnowledgeSchemaBuilder.NormalizeKey(filter.FieldKey);
         if (filter.Operator == KnowledgeFilterOperator.TagContains)
         {
-            var p = Add(parameters, state, filter.Value ?? throw new InvalidOperationException("TagContains requires a value."));
-            return $"EXISTS (SELECT 1 FROM sk_document_tags t WHERE t.document_id=d.id AND lower(t.tag)=lower({p}))";
+            var tag = filter.Value ?? throw new InvalidOperationException("TagContains requires a text value.");
+            if (tag.Type != KnowledgeFieldType.Text || tag.Text is null) throw new InvalidOperationException("TagContains requires a text value.");
+            var predicate = ScalarPredicate("t.tag", KnowledgeFilterOperator.Equal, tag, parameters, state);
+            return $"EXISTS (SELECT 1 FROM sk_document_tags t WHERE t.document_id=d.id AND ({predicate}))";
         }
-        if (filter.FieldKey is KnowledgeSystemFields.Title or KnowledgeSystemFields.Description)
-            return CompareScalar(filter.FieldKey == KnowledgeSystemFields.Title ? "d.title" : "d.description", filter, parameters, state);
-        if (filter.FieldKey == KnowledgeSystemFields.Tags) throw new NotSupportedException("Use KnowledgeFilters.HasTag for tag filtering.");
-
-        var field = $"@sk_f{state.Next()}"; parameters.Add(new NpgsqlParameter(field[1..], filter.FieldKey));
-        if (filter.Operator == KnowledgeFilterOperator.IsNull) return $"NOT EXISTS (SELECT 1 FROM sk_document_values v WHERE v.document_id=d.id AND v.field_key={field})";
-        if (filter.Operator == KnowledgeFilterOperator.IsNotNull) return $"EXISTS (SELECT 1 FROM sk_document_values v WHERE v.document_id=d.id AND v.field_key={field})";
-        var value = filter.Value ?? filter.Values?.FirstOrDefault() ?? throw new InvalidOperationException($"Filter {filter.Operator} requires a value.");
-        var column = ValueColumn(value.Type);
+        if (fieldKey == KnowledgeSystemFields.Tags) throw new NotSupportedException("Use KnowledgeFilters.HasTag for tag filtering.");
         if (filter.Operator == KnowledgeFilterOperator.In)
         {
-            var values = filter.Values ?? throw new InvalidOperationException("IN requires Values."); if (values.Count == 0) return "FALSE";
-            var names = new string[values.Count]; for (var i = 0; i < values.Count; i++) { if (values[i].Type != value.Type) throw new InvalidOperationException("All IN values must have the same type."); names[i] = Add(parameters, state, values[i]); }
-            return $"EXISTS (SELECT 1 FROM sk_document_values v WHERE v.document_id=d.id AND v.field_key={field} AND v.{column} IN ({string.Join(',', names)}))";
+            var values = filter.Values ?? throw new InvalidOperationException("IN requires values.");
+            if (values.Count == 0) return "FALSE";
+            // Equality expansion preserves typed null and mixed-type semantics of the in-memory evaluator.
+            return "(" + string.Join(" OR ", values.Select(candidate => CompileComparison(filter with { Operator = KnowledgeFilterOperator.Equal, Value = candidate, Values = null }, parameters, state))) + ")";
         }
-        return $"EXISTS (SELECT 1 FROM sk_document_values v WHERE v.document_id=d.id AND v.field_key={field} AND v.{column} {Operator(filter.Operator)} {Add(parameters, state, value)})";
+        if (filter.Operator == KnowledgeFilterOperator.NotEqual)
+            return $"NOT ({CompileComparison(filter with { Operator = KnowledgeFilterOperator.Equal }, parameters, state)})";
+
+        if (fieldKey is KnowledgeSystemFields.Title or KnowledgeSystemFields.Description)
+        {
+            var column = fieldKey == KnowledgeSystemFields.Title ? "d.title" : "d.description";
+            if (filter.Operator == KnowledgeFilterOperator.IsNull) return $"{column} IS NULL";
+            if (filter.Operator == KnowledgeFilterOperator.IsNotNull) return $"{column} IS NOT NULL";
+            var expected = filter.Value ?? throw new InvalidOperationException("Comparison requires a value.");
+            if (expected.Type != KnowledgeFieldType.Text) return "FALSE";
+            var predicate = ScalarPredicate(column, filter.Operator, expected, parameters, state);
+            return $"COALESCE(({predicate}), FALSE)";
+        }
+
+        var fieldParameter = "@sk_f" + state.Next();
+        parameters.Add(new NpgsqlParameter(fieldParameter[1..], fieldKey));
+        var scope = $"v.document_id=d.id AND v.field_key={fieldParameter}";
+        // IsNull intentionally means absence of a custom field, independently of a present typed-null value.
+        if (filter.Operator == KnowledgeFilterOperator.IsNull) return $"NOT EXISTS (SELECT 1 FROM sk_document_values v WHERE {scope})";
+        if (filter.Operator == KnowledgeFilterOperator.IsNotNull) return $"EXISTS (SELECT 1 FROM sk_document_values v WHERE {scope})";
+        var value = filter.Value ?? throw new InvalidOperationException($"Filter {filter.Operator} requires a value.");
+        var predicateSql = ScalarPredicate("v." + ValueColumn(value.Type), filter.Operator, value, parameters, state);
+        return $"EXISTS (SELECT 1 FROM sk_document_values v WHERE {scope} AND v.value_type={(int)value.Type} AND ({predicateSql}))";
     }
 
-    private static string CompareScalar(string column, KnowledgeComparisonFilter filter, List<NpgsqlParameter> parameters, ParameterState state)
+    private static string ScalarPredicate(string column, KnowledgeFilterOperator op, KnowledgeValue value, List<NpgsqlParameter> parameters, ParameterState state)
     {
-        if (filter.Operator == KnowledgeFilterOperator.IsNull) return $"{column} IS NULL";
-        if (filter.Operator == KnowledgeFilterOperator.IsNotNull) return $"{column} IS NOT NULL";
-        if (filter.Operator == KnowledgeFilterOperator.In)
+        if (value.ToObject() is null) return op == KnowledgeFilterOperator.Equal ? $"{column} IS NULL" : "FALSE";
+        var parameter = Add(parameters, state, value);
+        if (value.Type == KnowledgeFieldType.Text)
         {
-            var values = filter.Values ?? throw new InvalidOperationException("IN requires values."); if (values.Count == 0) return "FALSE";
-            var names = new string[values.Count]; for (var i = 0; i < values.Count; i++) names[i] = Add(parameters, state, values[i]);
-            return $"{column} IN ({string.Join(',', names)})";
+            return $"UPPER({column}) COLLATE \"C\" {Operator(op)} UPPER({parameter}) COLLATE \"C\"";
         }
-        return $"{column} {Operator(filter.Operator)} {Add(parameters, state, filter.Value ?? throw new InvalidOperationException("Comparison requires a value."))}";
+        return $"{column} {Operator(op)} {parameter}";
     }
 
     private static string Add(List<NpgsqlParameter> parameters, ParameterState state, KnowledgeValue value)
     {
-        var name = $"sk_p{state.Next()}"; parameters.Add(new NpgsqlParameter(name, value.ToObject() ?? DBNull.Value)); return "@" + name;
+        var name = "@sk_p" + state.Next();
+        var parameter = new NpgsqlParameter(name[1..], value.ToObject() ?? DBNull.Value);
+        if (value.Type == KnowledgeFieldType.DateTimeOffset && value.DateTimeOffset is { } dateTime) parameter.Value = dateTime.ToUniversalTime();
+        parameters.Add(parameter);
+        return name;
     }
-    private static string ValueColumn(KnowledgeFieldType type) => type switch { KnowledgeFieldType.Text => "text_value", KnowledgeFieldType.Int64 => "int_value", KnowledgeFieldType.Decimal => "decimal_value", KnowledgeFieldType.Boolean => "bool_value", KnowledgeFieldType.DateTimeOffset => "datetime_value", KnowledgeFieldType.Guid => "guid_value", _ => throw new NotSupportedException($"Unsupported field type {type}.") };
-    private static string Operator(KnowledgeFilterOperator op) => op switch { KnowledgeFilterOperator.Equal => "=", KnowledgeFilterOperator.NotEqual => "<>", KnowledgeFilterOperator.LessThan => "<", KnowledgeFilterOperator.LessThanOrEqual => "<=", KnowledgeFilterOperator.GreaterThan => ">", KnowledgeFilterOperator.GreaterThanOrEqual => ">=", _ => throw new NotSupportedException($"Operator {op} is not valid for a scalar comparison.") };
+
+    private static string ValueColumn(KnowledgeFieldType type) => type switch
+    {
+        KnowledgeFieldType.Text => "text_value", KnowledgeFieldType.Int64 => "int_value", KnowledgeFieldType.Decimal => "decimal_value",
+        KnowledgeFieldType.Boolean => "bool_value", KnowledgeFieldType.DateTimeOffset => "datetime_value", KnowledgeFieldType.Guid => "guid_value",
+        _ => throw new NotSupportedException($"Unsupported field type {type}.")
+    };
+    private static string Operator(KnowledgeFilterOperator op) => op switch
+    {
+        KnowledgeFilterOperator.Equal => "=", KnowledgeFilterOperator.LessThan => "<", KnowledgeFilterOperator.LessThanOrEqual => "<=",
+        KnowledgeFilterOperator.GreaterThan => ">", KnowledgeFilterOperator.GreaterThanOrEqual => ">=",
+        _ => throw new NotSupportedException($"Operator {op} is not valid for a scalar comparison.")
+    };
     private sealed class ParameterState { private int _value; public int Next() => _value++; }
 }

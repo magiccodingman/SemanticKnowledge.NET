@@ -7,7 +7,7 @@ namespace SemanticKnowledge.SqlServer;
 internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
     SemanticKnowledgeSqlServerOptions options,
     SqlServerSemanticSearch semanticSearch,
-    SqlServerFullTextSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider
+    SqlServerFullTextSearch lexicalSearch) : IKnowledgeAdvancedSearchProvider, IKnowledgeTransactionalLexicalProvider, IKnowledgeLexicalIndexLifecycle
 {
     private const string LexicalTable = "sk_lexical_sources";
     private const string FullTextCatalog = "SemanticKnowledgeSearch";
@@ -16,6 +16,8 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
 
     public string ProviderName => "SQL Server Full-Text Search";
     public bool LexicalSearchAvailable => _lexicalSearchAvailable;
+
+    private const string IndexStateTable = "sk_lexical_index_state";
 
     public async Task<bool> InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -66,7 +68,22 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
             """, connection))
             await fullText.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-        return missing;
+        await using (var state = new SqlCommand($"""
+            IF OBJECT_ID(N'{EscapeLiteral($"{options.Schema}.{IndexStateTable}")}',N'U') IS NULL
+                CREATE TABLE {Q(IndexStateTable)}(singleton int PRIMARY KEY CHECK(singleton=1), ready int NOT NULL CHECK(ready IN (0,1)));
+            IF NOT EXISTS(SELECT 1 FROM {Q(IndexStateTable)} WHERE singleton=1)
+                INSERT INTO {Q(IndexStateTable)}(singleton,ready) VALUES(1,0);
+            """, connection))
+        {
+            await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (missing)
+            {
+                state.CommandText = $"UPDATE {Q(IndexStateTable)} SET ready=0 WHERE singleton=1";
+                await state.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            state.CommandText = $"SELECT ready FROM {Q(IndexStateTable)} WHERE singleton=1";
+            return Convert.ToInt32(await state.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 1;
+        }
     }
 
     public async Task UpsertSourcesAsync(Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default)
@@ -74,26 +91,49 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
         if (!_lexicalSearchAvailable) return;
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var delete = new SqlCommand($"DELETE FROM {Q(LexicalTable)} WHERE item_id=@item AND entity_kind=@kind", connection, transaction))
+        await UpsertSourcesInTransactionAsync(connection, transaction, options.Schema, itemId, kind, sources, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task UpsertSourcesInTransactionAsync(SqlConnection connection, SqlTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken)
+    {
+        var table = $"{QI(schema)}.{QI(LexicalTable)}";
+        await using (var delete = new SqlCommand($"DELETE FROM {table} WHERE item_id=@item AND entity_kind=@kind", connection, transaction))
         {
             delete.Parameters.AddWithValue("@item", itemId); delete.Parameters.AddWithValue("@kind", (int)kind);
             await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         foreach (var source in sources)
         {
-            await using var insert = new SqlCommand($"INSERT INTO {Q(LexicalTable)}(source_id,item_id,entity_kind,knowledge_base_id,collection_id,document_id,field_id,field_key,text_value) VALUES(@source,@item,@kind,@kb,@collection,@document,@fieldId,@fieldKey,@text)", connection, transaction);
+            await using var insert = new SqlCommand($"INSERT INTO {table}(source_id,item_id,entity_kind,knowledge_base_id,collection_id,document_id,field_id,field_key,text_value) VALUES(@source,@item,@kind,@kb,@collection,@document,@fieldId,@fieldKey,@text)", connection, transaction);
             insert.Parameters.AddWithValue("@source", source.Id); insert.Parameters.AddWithValue("@item", source.ItemId); insert.Parameters.AddWithValue("@kind", (int)source.EntityKind); insert.Parameters.AddWithValue("@kb", source.KnowledgeBaseId); insert.Parameters.AddWithValue("@collection", source.CollectionId); insert.Parameters.AddWithValue("@document", (object?)source.DocumentId ?? DBNull.Value); insert.Parameters.AddWithValue("@fieldId", source.FieldId); insert.Parameters.AddWithValue("@fieldKey", source.FieldKey); insert.Parameters.AddWithValue("@text", source.Text);
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteSourcesAsync(Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken = default)
     {
         if (!_lexicalSearchAvailable) return;
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new SqlCommand($"DELETE FROM {Q(LexicalTable)} WHERE item_id=@item AND entity_kind=@kind", connection);
-        command.Parameters.AddWithValue("@item", itemId); command.Parameters.AddWithValue("@kind", (int)kind);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await DeleteSourcesInTransactionAsync(connection, transaction, options.Schema, itemId, kind, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task DeleteSourcesInTransactionAsync(SqlConnection connection, SqlTransaction transaction, string schema, Guid itemId, SemanticEntityKind kind, CancellationToken cancellationToken)
+    {
+        var table = $"{QI(schema)}.{QI(LexicalTable)}";
+        await using var command = new SqlCommand($"DELETE FROM {table} WHERE item_id=@item AND entity_kind=@kind", connection, transaction);
+        command.Parameters.AddWithValue("@item", itemId);
+        command.Parameters.AddWithValue("@kind", (int)kind);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task CompleteRebuildAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_lexicalSearchAvailable) return;
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new SqlCommand($"UPDATE {Q(IndexStateTable)} SET ready=1 WHERE singleton=1", connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -106,6 +146,7 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
             IF EXISTS(SELECT 1 FROM sys.fulltext_indexes WHERE object_id=OBJECT_ID(N'{qualifiedLiteral}'))
                 DROP FULLTEXT INDEX ON {Q(LexicalTable)};
             DROP TABLE IF EXISTS {Q(LexicalTable)};
+            DROP TABLE IF EXISTS {Q(IndexStateTable)};
             """, connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -115,6 +156,8 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         var metadata = await ReadMetadataAsync(connection, cancellationToken).ConfigureAwait(false);
         var collectionIds = await ResolveCollectionsAsync(connection, query, semanticQuery, metadata, cancellationToken).ConfigureAwait(false);
+        // An explicit collection scope that resolves to nothing must never become a global search.
+        if ((query.Mode == KnowledgeSearchMode.Scoped || query.CollectionIds.Count > 0) && collectionIds.Count == 0) return Array.Empty<KnowledgeAdvancedSearchCandidate>();
         var rankings = new List<SearchStageRanking<Guid>>();
         foreach (var stage in query.Retrievals.Where(stage => stage.Weight > 0))
             rankings.Add(stage.Kind == KnowledgeRetrievalKind.Semantic
@@ -172,13 +215,13 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
         }
         if (fieldRankings.Count == 0) return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = Array.Empty<SearchStageCandidate<Guid>>() };
         var fused = SearchRankFusion.Fuse(fieldRankings, new SearchFusionOptions { RankConstant = query.FusionRankConstant });
-        return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = fused.Select(item => new SearchStageCandidate<Guid> { Item = item.Item, RawScore = item.Score, LexicalFields = item.Contributions.SelectMany(contribution => contribution.LexicalFields ?? Array.Empty<LexicalFieldMatch>()).ToArray() }).ToArray() };
+        return new SearchStageRanking<Guid> { StageName = stage.Name, Kind = SearchRetrievalKind.Lexical, Weight = stage.Weight, Candidates = fused.Take(stageCount).Select(item => new SearchStageCandidate<Guid> { Item = item.Item, RawScore = item.Score, LexicalFields = item.Contributions.SelectMany(contribution => contribution.LexicalFields ?? Array.Empty<LexicalFieldMatch>()).ToArray() }).ToArray() };
     }
 
     private async Task<IReadOnlyList<Guid>> ResolveCollectionsAsync(SqlConnection connection, KnowledgeSearchQuery query, QueryEmbedding? semanticQuery, Metadata metadata, CancellationToken cancellationToken)
     {
         if (query.Mode == KnowledgeSearchMode.Global) return Array.Empty<Guid>();
-        if (query.Mode == KnowledgeSearchMode.Scoped)
+        if (query.CollectionIds.Count > 0 || query.Mode == KnowledgeSearchMode.Scoped)
             return query.IncludeDescendants ? await ExpandCollectionsAsync(connection, query.CollectionIds, cancellationToken).ConfigureAwait(false) : query.CollectionIds;
 
         var ids = new HashSet<Guid>();
@@ -214,7 +257,7 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
         if (seeds.Count == 0) return [];
         var names = new string[seeds.Count]; await using var command = new SqlCommand(); command.Connection = connection;
         for (var i = 0; i < seeds.Count; i++) { names[i] = $"@c{i}"; command.Parameters.AddWithValue(names[i], seeds[i]); }
-        command.CommandText = $"WITH sk_scope AS (SELECT id FROM {Q("sk_collections")} WHERE id IN ({string.Join(',', names)}) UNION ALL SELECT c.id FROM {Q("sk_collections")} c JOIN sk_scope s ON c.parent_collection_id=s.id) SELECT DISTINCT id FROM sk_scope OPTION (MAXRECURSION 32767)";
+        command.CommandText = $"WITH sk_scope AS (SELECT id, CAST(N'/' + CONVERT(nvarchar(36),id) + N'/' AS nvarchar(max)) AS visited FROM {Q("sk_collections")} WHERE id IN ({string.Join(',', names)}) UNION ALL SELECT c.id, CAST(s.visited + CONVERT(nvarchar(36),c.id) + N'/' AS nvarchar(max)) FROM {Q("sk_collections")} c JOIN sk_scope s ON c.parent_collection_id=s.id WHERE CHARINDEX(N'/' + CONVERT(nvarchar(36),c.id) + N'/',s.visited)=0) SELECT DISTINCT id FROM sk_scope OPTION (MAXRECURSION 32767)";
         var result = new List<Guid>(); await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false); while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) result.Add(reader.GetGuid(0)); return result.ToArray();
     }
 

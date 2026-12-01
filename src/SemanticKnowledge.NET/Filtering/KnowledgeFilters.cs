@@ -47,13 +47,15 @@ internal static class KnowledgeFilterEvaluator
 
     private static bool Compare(KnowledgeComparisonFilter filter, KnowledgeDocumentRecord document)
     {
+        var fieldKey = KnowledgeSchemaBuilder.NormalizeKey(filter.FieldKey);
         if (filter.Operator == KnowledgeFilterOperator.TagContains)
         {
             var expected = filter.Value?.Text ?? throw new InvalidOperationException("TagContains requires a text value.");
             return document.Tags.Contains(expected, StringComparer.OrdinalIgnoreCase);
         }
 
-        var actual = Resolve(filter.FieldKey, document);
+        if (fieldKey == KnowledgeSystemFields.Tags) throw new NotSupportedException("Use KnowledgeFilters.HasTag for tag filtering.");
+        var actual = Resolve(fieldKey, document);
         if (filter.Operator == KnowledgeFilterOperator.IsNull) return actual is null;
         if (filter.Operator == KnowledgeFilterOperator.IsNotNull) return actual is not null;
         if (filter.Operator == KnowledgeFilterOperator.In)
@@ -64,7 +66,7 @@ internal static class KnowledgeFilterEvaluator
         var expectedValue = filter.Value ?? throw new InvalidOperationException($"Filter {filter.Operator} requires a value.");
         if (filter.Operator == KnowledgeFilterOperator.Equal) return Equal(actual, expectedValue);
         if (filter.Operator == KnowledgeFilterOperator.NotEqual) return !Equal(actual, expectedValue);
-        if (actual is null || actual.Value.Type != expectedValue.Type) return false;
+        if (actual is null || actual.Value.Type != expectedValue.Type || actual.Value.ToObject() is null || expectedValue.ToObject() is null) return false;
         var comparison = CompareValues(actual.Value, expectedValue);
         return filter.Operator switch
         {

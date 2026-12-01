@@ -66,7 +66,7 @@ internal sealed class KnowledgeSynchronizationService(
     ISemanticKnowledgeStore store,
     SemanticKnowledgeStore coreStore,
     IKnowledgeStorageProvider storage,
-    IKnowledgeEmbeddingProvider embeddings,
+    KnowledgeEmbeddingReuse embeddingReuse,
     IEnumerable<IKnowledgeCollectionSnapshotProvider> snapshotProviders) : IKnowledgeSynchronizationService
 {
     private readonly IKnowledgeCollectionSnapshotProvider? _snapshotProvider = snapshotProviders.SingleOrDefault();
@@ -266,7 +266,7 @@ internal sealed class KnowledgeSynchronizationService(
         {
             var text = GetText(document, field);
             if (string.IsNullOrWhiteSpace(text)) continue;
-            var records = await embeddings.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false);
+            var records = await embeddingReuse.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false);
             if (field.SemanticMode == SemanticMode.Whole && records.Count > 1)
                 throw new InvalidOperationException($"Semantic field '{field.Key}' is configured as Whole but the embedding provider chunked it. Reduce the field size or configure it as Chunked.");
             var weight = SemanticWeightProfileV1.ToScorerWeight(field.SemanticWeightPercent, semanticFields.Length);

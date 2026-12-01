@@ -42,7 +42,14 @@ internal sealed class KnowledgeCatalog(
             throw new ArgumentException("Collection and KnowledgeBase IDs cannot be empty.", nameof(collection));
         ArgumentException.ThrowIfNullOrWhiteSpace(collection.Title);
 
+        collection = collection with
+        {
+            Title = collection.Title.Trim(),
+            Tags = collection.Tags.Where(tag => !string.IsNullOrWhiteSpace(tag)).Select(tag => tag.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+        };
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        // Model failures must not change the canonical Collection metadata.
+        var semanticSources = await BuildSemanticSourcesAsync(collection, cancellationToken).ConfigureAwait(false);
         await catalogStorage.UpsertCollectionAsync(collection, cancellationToken).ConfigureAwait(false);
 
         var persisted = (await storage.GetCollectionsAsync(collection.KnowledgeBaseId, cancellationToken).ConfigureAwait(false))
@@ -51,7 +58,7 @@ internal sealed class KnowledgeCatalog(
 
         await storage.UpsertCollectionSemanticSourcesAsync(
             persisted,
-            await BuildSemanticSourcesAsync(persisted, cancellationToken).ConfigureAwait(false),
+            semanticSources,
             cancellationToken).ConfigureAwait(false);
 
         if (_advancedSearch is not null)

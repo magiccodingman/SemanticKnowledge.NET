@@ -53,6 +53,9 @@ public interface IKnowledgeStorageProvider
     Task UpsertDocumentAsync(KnowledgeDocumentRecord document, IReadOnlyList<SemanticSourceRecord> semanticSources, CancellationToken cancellationToken = default);
     Task<KnowledgeDocumentRecord?> GetDocumentAsync(Guid documentId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsAsync(Guid? knowledgeBaseId = null, CancellationToken cancellationToken = default);
+    /// <summary>Coherent header/tags read that may omit custom values for metadata-only search results.</summary>
+    Task<KnowledgeDocumentRecord?> GetDocumentMetadataAsync(Guid documentId, CancellationToken cancellationToken = default)
+        => GetDocumentAsync(documentId, cancellationToken);
     /// <summary>Collection-scoped canonical read; providers should avoid hydrating the rest of a knowledge base.</summary>
     async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
         => (await GetDocumentsAsync(knowledgeBaseId, cancellationToken).ConfigureAwait(false))

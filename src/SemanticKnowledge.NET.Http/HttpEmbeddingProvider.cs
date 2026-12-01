@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
@@ -24,6 +25,8 @@ public sealed class SemanticKnowledgeHttpEmbeddingOptions
         if (string.IsNullOrWhiteSpace(ModelId) || string.IsNullOrWhiteSpace(SpaceId)) throw new InvalidOperationException("ModelId and SpaceId are required for embedding-space safety.");
         if (Dimensions <= 0) throw new InvalidOperationException("Dimensions must be greater than zero.");
         if (MaxRetries < 0 || ApproximateChunkCharacters <= 0) throw new InvalidOperationException("HTTP retry/chunk options are invalid.");
+        if (Timeout != System.Threading.Timeout.InfiniteTimeSpan && Timeout <= TimeSpan.Zero) throw new InvalidOperationException("HTTP Timeout must be positive or infinite.");
+        if (TokenCountEndpoint is not null && !TokenCountEndpoint.IsAbsoluteUri) throw new InvalidOperationException("TokenCountEndpoint must be absolute.");
     }
 }
 
@@ -111,6 +114,7 @@ internal sealed class HttpKnowledgeEmbeddingProvider(HttpClient http, SemanticKn
         var payload = await response.Content.ReadFromJsonAsync(HttpEmbeddingJsonContext.Default.HttpEmbeddingResponse, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Embedding API returned an empty response.");
         var values = payload.Embedding ?? payload.Data?.FirstOrDefault()?.Embedding ?? throw new InvalidOperationException("Embedding API response did not contain an embedding vector.");
+        if (values.Any(value => !float.IsFinite(value))) throw new InvalidOperationException("Embedding API returned a non-finite coordinate.");
         if (values.Length != remote.Dimensions) throw new InvalidOperationException($"Embedding API returned {values.Length} dimensions; configured dimensions are {remote.Dimensions}.");
         return EmbeddingVector.FromFloat32(values, EmbeddingVectorFormat.Float32);
     }
@@ -122,34 +126,64 @@ internal sealed class HttpKnowledgeEmbeddingProvider(HttpClient http, SemanticKn
         using var response = await SendWithRetryAsync(remote.TokenCountEndpoint!, new HttpTokenRequest(remote.ModelId, text), cancellationToken).ConfigureAwait(false);
         var payload = await response.Content.ReadFromJsonAsync(HttpEmbeddingJsonContext.Default.HttpTokenResponse, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Tokenizer API returned an empty response.");
-        if (payload.Tokens < 0) throw new InvalidOperationException("Tokenizer API returned a negative token count.");
+        if (payload.Tokens < 0 || (!string.IsNullOrWhiteSpace(text) && payload.Tokens == 0))
+            throw new InvalidOperationException("Tokenizer API must return a positive token count for nonempty input.");
         return payload.Tokens;
     }
 
     private async Task<HttpResponseMessage> SendWithRetryAsync(Uri uri, object payload, CancellationToken cancellationToken)
     {
         Exception? last = null;
-        for (var attempt = 0; attempt <= remote.MaxRetries; attempt++)
+        for (var attempt = 0; ; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            HttpContent content = payload switch
+            {
+                HttpEmbeddingRequest embedding => JsonContent.Create(embedding, HttpEmbeddingJsonContext.Default.HttpEmbeddingRequest),
+                HttpTokenRequest token => JsonContent.Create(token, HttpEmbeddingJsonContext.Default.HttpTokenRequest),
+                _ => throw new NotSupportedException($"Unsupported HTTP payload type {payload.GetType().Name}.")
+            };
+            using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
+            if (!string.IsNullOrWhiteSpace(remote.BearerToken)) request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", remote.BearerToken);
+
+            HttpResponseMessage? response = null;
+            var delay = TimeSpan.FromMilliseconds(Math.Min(30_000d, 100d * Math.Pow(2, Math.Min(attempt, 20))));
             try
             {
-                HttpContent content = payload switch
-                {
-                    HttpEmbeddingRequest embedding => JsonContent.Create(embedding, HttpEmbeddingJsonContext.Default.HttpEmbeddingRequest),
-                    HttpTokenRequest token => JsonContent.Create(token, HttpEmbeddingJsonContext.Default.HttpTokenRequest),
-                    _ => throw new NotSupportedException($"Unsupported HTTP payload type {payload.GetType().Name}.")
-                };
-                using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
-                if (!string.IsNullOrWhiteSpace(remote.BearerToken)) request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", remote.BearerToken);
-                var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode) return response;
-                if ((int)response.StatusCode < 500 && response.StatusCode != System.Net.HttpStatusCode.TooManyRequests) response.EnsureSuccessStatusCode();
-                last = new HttpRequestException($"Embedding API returned {(int)response.StatusCode} {response.ReasonPhrase}."); response.Dispose();
+                // Include the response body in HttpClient's configured timeout.
+                response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested) { last = ex; }
-            if (attempt < remote.MaxRetries) await Task.Delay(TimeSpan.FromMilliseconds(100 * Math.Pow(2, attempt)), cancellationToken).ConfigureAwait(false);
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && !cancellationToken.IsCancellationRequested)
+            {
+                last = ex;
+            }
+
+            if (response is not null)
+            {
+                if (response.IsSuccessStatusCode) return response;
+                try
+                {
+                    var status = response.StatusCode;
+                    if (status != HttpStatusCode.RequestTimeout && status != HttpStatusCode.TooManyRequests && (int)status < 500)
+                        response.EnsureSuccessStatusCode();
+                    last = new HttpRequestException($"Embedding API returned {(int)status} {response.ReasonPhrase}.", null, status);
+                    if (response.Headers.RetryAfter is { } retryAfter)
+                    {
+                        var requested = retryAfter.Delta ?? (retryAfter.Date - DateTimeOffset.UtcNow);
+                        if (requested is { } retryDelay && retryDelay > delay)
+                            delay = retryDelay > TimeSpan.FromMinutes(5) ? TimeSpan.FromMinutes(5) : retryDelay;
+                    }
+                }
+                finally
+                {
+                    response.Dispose();
+                }
+            }
+
+            if (attempt >= remote.MaxRetries) break;
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
         }
-        throw new HttpRequestException("Embedding API request failed after retries.", last);
+        throw new HttpRequestException("Embedding API request failed after retries.", last, (last as HttpRequestException)?.StatusCode);
     }
 
     private EmbeddingIdentity BaseIdentity() => new() { ModelId = remote.ModelId, SourceRevision = remote.SourceRevision, EmbeddingSpaceFingerprint = remote.SpaceId, IsNormalized = false };
@@ -187,8 +221,9 @@ public sealed record HttpEmbeddingRequest(string Model, string Input);
 public sealed record HttpEmbeddingDatum(float[] Embedding);
 public sealed record HttpEmbeddingResponse(float[]? Embedding, HttpEmbeddingDatum[]? Data);
 public sealed record HttpTokenRequest(string Model, string Input);
-public sealed record HttpTokenResponse(int Tokens);
+public sealed record HttpTokenResponse([property: JsonRequired] int Tokens);
 
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(HttpEmbeddingRequest))]
 [JsonSerializable(typeof(HttpEmbeddingResponse))]
 [JsonSerializable(typeof(HttpTokenRequest))]

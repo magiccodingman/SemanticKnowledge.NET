@@ -20,6 +20,7 @@ public interface ISemanticKnowledgeStore
 internal sealed class SemanticKnowledgeStore(
     SemanticKnowledgeOptions options,
     IKnowledgeEmbeddingProvider embeddings,
+    KnowledgeEmbeddingReuse embeddingReuse,
     IKnowledgeStorageProvider storage,
     IKnowledgeLogicalVersionAccessor logicalVersion,
     IEnumerable<KnowledgeMigrationStep> migrations,
@@ -138,7 +139,9 @@ internal sealed class SemanticKnowledgeStore(
         var hits = new List<KnowledgeSearchHit>(query.Top);
         foreach (var candidate in candidates)
         {
-            var document = await storage.GetDocumentAsync(candidate.DocumentId, cancellationToken).ConfigureAwait(false);
+            var document = query.PostFilter is null
+                ? await storage.GetDocumentMetadataAsync(candidate.DocumentId, cancellationToken).ConfigureAwait(false)
+                : await storage.GetDocumentAsync(candidate.DocumentId, cancellationToken).ConfigureAwait(false);
             if (document is null || !KnowledgeFilterEvaluator.Matches(query.PostFilter, document)) continue;
             hits.Add(new KnowledgeSearchHit
             {
@@ -186,6 +189,7 @@ internal sealed class SemanticKnowledgeStore(
             if (_advancedSearch is not null) await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
         }
         await storage.ResetAsync(cancellationToken).ConfigureAwait(false);
+        embeddingReuse.Clear();
     }
 
     private async Task PersistDocumentAsync(KnowledgeDocumentRecord record, KnowledgeSchemaDefinition schema, CancellationToken cancellationToken)
@@ -322,7 +326,7 @@ internal sealed class SemanticKnowledgeStore(
     private async Task AddCollectionSourceAsync(KnowledgeCollectionRecord collection, Guid fieldId, string fieldKey, string? text, float weight, List<SemanticSourceRecord> destination, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        foreach (var embedding in await embeddings.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false)) destination.Add(new SemanticSourceRecord { Id = Guid.NewGuid(), KnowledgeBaseId = collection.KnowledgeBaseId, CollectionId = collection.Id, ItemId = collection.Id, EntityKind = SemanticEntityKind.Collection, FieldId = fieldId, FieldKey = fieldKey, ScorerWeight = weight, Embedding = embedding });
+        foreach (var embedding in await embeddingReuse.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false)) destination.Add(new SemanticSourceRecord { Id = Guid.NewGuid(), KnowledgeBaseId = collection.KnowledgeBaseId, CollectionId = collection.Id, ItemId = collection.Id, EntityKind = SemanticEntityKind.Collection, FieldId = fieldId, FieldKey = fieldKey, ScorerWeight = weight, Embedding = embedding });
     }
 
     private async Task<IReadOnlyList<SemanticSourceRecord>> BuildSemanticSourcesAsync(KnowledgeDocumentRecord document, KnowledgeSchemaDefinition schema, CancellationToken cancellationToken)
@@ -333,7 +337,7 @@ internal sealed class SemanticKnowledgeStore(
         foreach (var field in semanticFields)
         {
             var text = GetText(document, field); if (string.IsNullOrWhiteSpace(text)) continue;
-            var records = await embeddings.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false);
+            var records = await embeddingReuse.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false);
             if (field.SemanticMode == SemanticMode.Whole && records.Count > 1) throw new InvalidOperationException($"Semantic field '{field.Key}' is configured as Whole but the embedding provider chunked it. Reduce the field size or configure it as Chunked.");
             var weight = SemanticWeightProfileV1.ToScorerWeight(field.SemanticWeightPercent, semanticFields.Length);
             foreach (var embedding in records) sources.Add(new SemanticSourceRecord { Id = Guid.NewGuid(), KnowledgeBaseId = document.KnowledgeBaseId, CollectionId = document.CollectionId, ItemId = document.Id, EntityKind = SemanticEntityKind.Document, DocumentId = document.Id, FieldId = field.Id, FieldKey = field.Key, ScorerWeight = weight, Embedding = embedding });

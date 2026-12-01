@@ -61,6 +61,7 @@ internal sealed class SqliteArchiveStorage(SemanticKnowledgeSqliteOptions option
         ValidateCollection(collection);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await ValidateCollectionOwnershipAsync(connection, transaction, collection, cancellationToken).ConfigureAwait(false);
         await using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
@@ -75,7 +76,7 @@ internal sealed class SqliteArchiveStorage(SemanticKnowledgeSqliteOptions option
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         await using (var delete = connection.CreateCommand()) { delete.Transaction = transaction; delete.CommandText = "DELETE FROM sk_collection_tags WHERE collection_id=$id"; delete.Parameters.AddWithValue("$id", collection.Id.ToString("D")); await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false); }
-        foreach (var tag in collection.Tags)
+        foreach (var tag in NormalizeTags(collection.Tags))
         {
             await using var command = connection.CreateCommand(); command.Transaction = transaction; command.CommandText = "INSERT INTO sk_collection_tags(collection_id,tag) VALUES($id,$tag)"; command.Parameters.AddWithValue("$id", collection.Id.ToString("D")); command.Parameters.AddWithValue("$tag", tag); await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -88,6 +89,56 @@ internal sealed class SqliteArchiveStorage(SemanticKnowledgeSqliteOptions option
         await using var command = connection.CreateCommand(); command.CommandText = "SELECT id FROM sk_documents WHERE knowledge_base_id=$kb ORDER BY id"; command.Parameters.AddWithValue("$kb", knowledgeBaseId.ToString("D"));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) yield return Guid.Parse(reader.GetString(0));
+    }
+
+
+    private static async Task ValidateCollectionOwnershipAsync(SqliteConnection connection, SqliteTransaction transaction, KnowledgeCollectionRecord collection, CancellationToken cancellationToken)
+    {
+        // A KnowledgeBase row serializes hierarchy changes across provider instances/processes.
+        await using var knowledgeBase = new SqliteCommand($"SELECT id FROM sk_knowledge_bases WHERE id=$kb", connection, transaction);
+        knowledgeBase.Parameters.AddWithValue("$kb", collection.KnowledgeBaseId.ToString("D"));
+        if (await knowledgeBase.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null or DBNull)
+            throw new InvalidOperationException($"KnowledgeBase {collection.KnowledgeBaseId} does not exist.");
+
+        await using var existing = new SqliteCommand($"SELECT knowledge_base_id FROM sk_collections WHERE id=$id", connection, transaction);
+        existing.Parameters.AddWithValue("$id", collection.Id.ToString("D"));
+        var existingKnowledgeBase = await existing.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        if (existingKnowledgeBase is not null and not DBNull &&
+            Guid.Parse(Convert.ToString(existingKnowledgeBase, System.Globalization.CultureInfo.InvariantCulture)!) != collection.KnowledgeBaseId)
+            throw new InvalidOperationException("An existing Collection cannot move to another KnowledgeBase. Create a new Collection and explicitly migrate its documents.");
+
+        if (collection.DefaultSchemaId is { } schemaId)
+        {
+            await using var schema = new SqliteCommand($"SELECT COUNT(*) FROM sk_schemas WHERE id=$schema", connection, transaction);
+            schema.Parameters.AddWithValue("$schema", schemaId.ToString("D"));
+            if (Convert.ToInt32(await schema.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 1)
+                throw new InvalidOperationException($"Schema {schemaId} is not registered.");
+        }
+
+        var parents = new Dictionary<Guid, Guid?>();
+        await using (var graph = new SqliteCommand($"SELECT id,parent_collection_id FROM sk_collections WHERE knowledge_base_id=$kb", connection, transaction))
+        {
+            graph.Parameters.AddWithValue("$kb", collection.KnowledgeBaseId.ToString("D"));
+            await using var reader = await graph.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                parents.Add(Guid.Parse(reader.GetString(0)), reader.IsDBNull(1) ? null : Guid.Parse(reader.GetString(1)));
+        }
+        parents[collection.Id] = collection.ParentCollectionId;
+        var completed = new HashSet<Guid>();
+        foreach (var id in parents.Keys)
+        {
+            var path = new HashSet<Guid>();
+            Guid? current = id;
+            while (current is { } node && !completed.Contains(node))
+            {
+                if (!parents.TryGetValue(node, out var parent))
+                    throw new InvalidOperationException("A Collection parent is missing or belongs to another KnowledgeBase.");
+                if (!path.Add(node))
+                    throw new InvalidOperationException("The Collection hierarchy contains a cycle.");
+                current = parent;
+            }
+            completed.UnionWith(path);
+        }
     }
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
