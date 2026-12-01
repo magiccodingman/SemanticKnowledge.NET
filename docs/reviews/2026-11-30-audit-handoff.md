@@ -54,6 +54,8 @@ Schema identity, revision and indexing-relevant field configuration participate 
 
 ### Exact decimals and text
 
+**Stop old binaries and writers before upgrading SQLite or SQL Server.** New-format writes use the exact decimal columns and leave the legacy numeric column null. Mixed-version readers/writers are unsupported; compatibility means opening and upgrading existing data with the new library. A binary downgrade alone does not undo this data-format change.
+
 Internal provider upgrades add exact decimal text and sort-key columns. Existing approximate SQLite values can only migrate to the numeric value recoverable from their current representation; lost original precision cannot be reconstructed. A legacy value outside .NET decimal range fails with a diagnostic instead of being silently discarded or rounded into a new range. Resolve that source row from authoritative data before retrying.
 
 SQL Server text migrates to nvarchar(max). SQL Server indexed external identities are limited to **842 UTF-16 code units** for the composite knowledge-base/external-ID index. Migration preflights both duplicate and overlong existing IDs; resolve them explicitly before retrying. No automatic truncation, identity merge or duplicate deletion is performed.
@@ -67,6 +69,8 @@ Built-in document/index writes are atomic at the database-row level. SQL Server'
 Archive validation failures apply no imported records. After preflight, cancellation, a model error, or a storage error may leave an applied prefix. Retry the same stable-ID archive as an idempotent merge and inspect the error. A large import is not one database-wide atomic transaction.
 
 Custom providers can keep the original interfaces. Implement the optional transaction/replay capabilities only when the provider can honor their physical-state and locking contracts. A decorator that intentionally keeps the fallback path should forward readiness/reset hooks for its own storage. Built-in reset ownership does not suppress unrelated custom reset hooks.
+
+SQL Server's coherent canonical reads currently serialize with writers at the collection row. Benchmark contention on busy collections when evaluating this correctness-first locking choice.
 
 ### Embedding reuse
 
