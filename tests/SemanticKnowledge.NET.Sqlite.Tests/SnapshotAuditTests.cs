@@ -182,8 +182,8 @@ public sealed class SnapshotAuditTests
         var publishing = new[] { PublishAsync(first), PublishAsync(second) };
         start.SetResult(true);
         var results = await Task.WhenAll(publishing);
-        var winner = Assert.Single(results.Where(result => result.Failure is null)).Snapshot;
-        var loser = Assert.Single(results.Where(result => result.Failure is not null)).Snapshot;
+        var winner = Assert.Single(results, result => result.Failure is null).Snapshot;
+        var loser = Assert.Single(results, result => result.Failure is not null).Snapshot;
         var document = await store.GetDocumentAsync(sharedId, ct);
         Assert.Equal(winner.CollectionId, document!.CollectionId);
         Assert.Equal(winner.SourceRevision, document.Title);
