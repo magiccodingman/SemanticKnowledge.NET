@@ -8,6 +8,70 @@ namespace SemanticKnowledge.SqlServer.Tests;
 public sealed class StorageAuditRegressionTests
 {
     [Fact]
+    public async Task Independent_lexical_initializers_share_the_database_catalog()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var connectionString = Environment.GetEnvironmentVariable("SEMANTIC_KNOWLEDGE_SQLSERVER");
+        Assert.False(string.IsNullOrWhiteSpace(connectionString));
+        var firstSchema = $"SKFullText_{Guid.NewGuid():N}";
+        var secondSchema = $"SKFullText_{Guid.NewGuid():N}";
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(ct);
+        await using var command = new SqlCommand($"CREATE SCHEMA [{firstSchema}];", connection);
+        await command.ExecuteNonQueryAsync(ct);
+        command.CommandText = $"CREATE SCHEMA [{secondSchema}];";
+        await command.ExecuteNonQueryAsync(ct);
+
+        try
+        {
+            await using var first = Build(firstSchema);
+            await using var second = Build(secondSchema);
+            await using var sameSchema = Build(firstSchema);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var initializers = new[] { first, second, sameSchema }.Select(InitializeAsync).ToArray();
+            start.SetResult();
+            await Task.WhenAll(initializers);
+
+            command.CommandText = """
+                SELECT COUNT(*) FROM sys.fulltext_indexes AS i
+                JOIN sys.tables AS t ON t.object_id=i.object_id
+                JOIN sys.fulltext_catalogs AS c ON c.fulltext_catalog_id=i.fulltext_catalog_id
+                WHERE t.schema_id IN (SCHEMA_ID(@first), SCHEMA_ID(@second))
+                    AND t.name=N'sk_lexical_sources' AND c.name=N'SemanticKnowledgeSearch';
+                """;
+            command.Parameters.AddWithValue("@first", firstSchema);
+            command.Parameters.AddWithValue("@second", secondSchema);
+            Assert.Equal(2, await command.ExecuteScalarAsync(ct));
+
+            async Task InitializeAsync(ServiceProvider services)
+            {
+                await start.Task.WaitAsync(ct);
+                var provider = services.GetRequiredService<IKnowledgeAdvancedSearchProvider>();
+                Assert.True(await provider.InitializeAsync(ct));
+                Assert.True(provider.LexicalSearchAvailable);
+            }
+        }
+        finally
+        {
+            command.CommandText = $"""
+                DROP TABLE IF EXISTS [{firstSchema}].[sk_lexical_sources], [{firstSchema}].[sk_lexical_index_state],
+                    [{secondSchema}].[sk_lexical_sources], [{secondSchema}].[sk_lexical_index_state];
+                DROP SCHEMA [{firstSchema}];
+                DROP SCHEMA [{secondSchema}];
+                """;
+            await command.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        ServiceProvider Build(string schema)
+        {
+            var services = new ServiceCollection();
+            services.AddSemanticKnowledge(options => options.LexicalOnly = true)
+                .UseSqlServer(options => { options.ConnectionString = connectionString!; options.Schema = schema; });
+            return services.BuildServiceProvider();
+        }
+    }
+
+    [Fact]
     public async Task Existing_schema_migrates_long_text_exact_decimals_hashes_and_reset_ownership()
     {
         var ct = TestContext.Current.CancellationToken;

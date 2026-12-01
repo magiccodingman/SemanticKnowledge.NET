@@ -21,13 +21,34 @@ internal sealed class SqlServerAdvancedKnowledgeSearchProvider(
 
     public async Task<bool> InitializeAsync(CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        // Full-text index creation cannot run inside a user transaction.
+        // Closing this dedicated session releases its lock even if initialization is canceled.
+        var connectionString = new SqlConnectionStringBuilder(options.ConnectionString) { Pooling = false, Enlist = false };
+        await using var connection = new SqlConnection(connectionString.ConnectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using (var probe = new SqlCommand("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')", connection))
         {
             var installed = Convert.ToInt32(await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) ?? 0);
             _lexicalSearchAvailable = installed == 1;
         }
         if (!_lexicalSearchAvailable) return false;
+
+        // All schemas in this database share the full-text catalog.
+        await using (var acquire = new SqlCommand("""
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock
+                @Resource = N'SemanticKnowledge.FullText.Initialize',
+                @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 30000;
+            SELECT @result;
+            """, connection) { CommandTimeout = 35 })
+        {
+            var result = Convert.ToInt32(await acquire.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+            if (result < 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new InvalidOperationException($"Could not acquire the SQL Server full-text initialization lock (status {result}).");
+            }
+        }
 
         var qualifiedLiteral = EscapeLiteral($"{options.Schema}.{LexicalTable}");
         await using var exists = new SqlCommand($"SELECT CASE WHEN OBJECT_ID(N'{qualifiedLiteral}', N'U') IS NULL THEN 0 ELSE 1 END", connection);
