@@ -23,13 +23,15 @@ internal sealed class SemanticKnowledgeStore(
     IKnowledgeStorageProvider storage,
     IKnowledgeLogicalVersionAccessor logicalVersion,
     IEnumerable<KnowledgeMigrationStep> migrations,
-    IEnumerable<IKnowledgeAdvancedSearchProvider> advancedSearchProviders) : ISemanticKnowledgeStore
+    IEnumerable<IKnowledgeAdvancedSearchProvider> advancedSearchProviders,
+    IEnumerable<IKnowledgeCollectionSnapshotResetter> snapshotResetters) : ISemanticKnowledgeStore
 {
     private static readonly Guid CollectionTitleFieldId = new("b6a961c4-71a2-41e8-9ab4-8cb51e223201");
     private static readonly Guid CollectionDescriptionFieldId = new("b6a961c4-71a2-41e8-9ab4-8cb51e223202");
     private static readonly Guid CollectionTagsFieldId = new("b6a961c4-71a2-41e8-9ab4-8cb51e223203");
     private readonly KnowledgeMigrationStep[] _migrations = migrations.ToArray();
     private readonly IKnowledgeAdvancedSearchProvider? _advancedSearch = advancedSearchProviders.SingleOrDefault();
+    private readonly IKnowledgeCollectionSnapshotResetter[] _snapshotResetters = snapshotResetters.ToArray();
     private KnowledgeProviderCapabilities? _capabilities;
     private KnowledgeEmbeddingProviderInfo? _embeddingInfo;
     private readonly SemaphoreSlim _initialization = new(1, 1);
@@ -57,14 +59,14 @@ internal sealed class SemanticKnowledgeStore(
             else if (options.PersistenceMode == KnowledgePersistenceMode.Rebuildable)
             {
                 _ = await InitializeStorageAsync(storedVersion.Value, cancellationToken).ConfigureAwait(false);
-                if (_advancedSearch is not null) await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
-                await storage.ResetAsync(cancellationToken).ConfigureAwait(false);
+                await ResetStorageAsync(cancellationToken).ConfigureAwait(false);
                 capabilities = await InitializeStorageAsync(options.DatabaseVersion, cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 capabilities = await InitializeStorageAsync(storedVersion.Value, cancellationToken).ConfigureAwait(false);
                 capabilities = await EnsureEmbeddingGenerationAsync(capabilities, cancellationToken).ConfigureAwait(false);
+                capabilities = await EnsureAdvancedSearchIndexAsync(capabilities, cancellationToken).ConfigureAwait(false);
                 await ApplyLogicalMigrationsAsync(storedVersion.Value, options.DatabaseVersion, cancellationToken).ConfigureAwait(false);
                 capabilities = await InitializeStorageAsync(options.DatabaseVersion, cancellationToken).ConfigureAwait(false);
             }
@@ -93,11 +95,11 @@ internal sealed class SemanticKnowledgeStore(
     public async Task<Guid> UpsertDocumentAsync(KnowledgeDocumentInput input, CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        input = KnowledgeDocumentCanonicalization.Normalize(input);
         var schema = await storage.GetSchemaAsync(input.SchemaId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Schema {input.SchemaId} is not registered.");
         ValidateDocument(input, schema);
-        var record = CreateDocumentRecord(input, input.Id ?? Guid.NewGuid());
-        await storage.UpsertDocumentAsync(record, await BuildSemanticSourcesAsync(record, schema, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
-        if (_advancedSearch is not null) await _advancedSearch.UpsertSourcesAsync(record.Id, SemanticEntityKind.Document, BuildDocumentLexicalSources(record, schema), cancellationToken).ConfigureAwait(false);
+        var record = KnowledgeDocumentCanonicalization.CreateRecord(input, input.Id ?? Guid.NewGuid(), schema);
+        await PersistDocumentAsync(record, schema, cancellationToken).ConfigureAwait(false);
         return record.Id;
     }
 
@@ -158,16 +160,60 @@ internal sealed class SemanticKnowledgeStore(
     public async Task DeleteDocumentAsync(Guid documentId, CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        if (_advancedSearch is not null) await _advancedSearch.DeleteSourcesAsync(documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
-        await storage.DeleteDocumentAsync(documentId, cancellationToken).ConfigureAwait(false);
+        if (storage is IKnowledgeAtomicDocumentStorage atomic && _advancedSearch is IKnowledgeTransactionalLexicalProvider && _advancedSearch.LexicalSearchAvailable)
+            await atomic.DeleteDocumentWithLexicalAsync(documentId, cancellationToken).ConfigureAwait(false);
+        else
+        {
+            // Removing canonical data first keeps failed cleanup from removing searchability of a live record.
+            await storage.DeleteDocumentAsync(documentId, cancellationToken).ConfigureAwait(false);
+            if (_advancedSearch is not null) await _advancedSearch.DeleteSourcesAsync(documentId, SemanticEntityKind.Document, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        if (_advancedSearch is not null) await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
-        await storage.ResetAsync(cancellationToken).ConfigureAwait(false);
+        await ResetStorageAsync(cancellationToken).ConfigureAwait(false);
         _capabilities = null; _embeddingInfo = null;
+    }
+
+    private async Task ResetStorageAsync(CancellationToken cancellationToken)
+    {
+        if (storage is not IKnowledgeAtomicResetStorage)
+        {
+            foreach (var resetter in _snapshotResetters)
+                await resetter.ResetAsync(cancellationToken).ConfigureAwait(false);
+            if (_advancedSearch is not null) await _advancedSearch.ResetAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await storage.ResetAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task PersistDocumentAsync(KnowledgeDocumentRecord record, KnowledgeSchemaDefinition schema, CancellationToken cancellationToken)
+    {
+        // All potentially expensive/failing model work completes before acquiring the database transaction.
+        var semantic = await BuildSemanticSourcesAsync(record, schema, cancellationToken).ConfigureAwait(false);
+        var lexical = BuildDocumentLexicalSources(record, schema);
+        if (storage is IKnowledgeAtomicDocumentStorage atomic && _advancedSearch is IKnowledgeTransactionalLexicalProvider && _advancedSearch.LexicalSearchAvailable)
+            await atomic.UpsertDocumentWithLexicalAsync(record, semantic, lexical, cancellationToken).ConfigureAwait(false);
+        else
+        {
+            await storage.UpsertDocumentAsync(record, semantic, cancellationToken).ConfigureAwait(false);
+            if (_advancedSearch is not null)
+                await _advancedSearch.UpsertSourcesAsync(record.Id, SemanticEntityKind.Document, lexical, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    internal async Task RepairDocumentLexicalIndexAsync(KnowledgeDocumentRecord document, CancellationToken cancellationToken)
+    {
+        if (_advancedSearch is null || !_advancedSearch.LexicalSearchAvailable) return;
+        // Built-in mutations publish both parts atomically, and initialization replays legacy/incomplete indexes.
+        if (storage is IKnowledgeAtomicDocumentStorage && _advancedSearch is IKnowledgeTransactionalLexicalProvider) return;
+        var current = await storage.GetDocumentAsync(document.Id, cancellationToken).ConfigureAwait(false);
+        if (current is null) return;
+        var schema = await storage.GetSchemaAsync(current.SchemaId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Stored document {current.Id} references missing schema {current.SchemaId}.");
+        // Third-party/decorated providers keep the original SPI; an unchanged sync must still repair a prior failed index write.
+        await _advancedSearch.UpsertSourcesAsync(current.Id, SemanticEntityKind.Document, BuildDocumentLexicalSources(current, schema), cancellationToken).ConfigureAwait(false);
     }
 
     private void ValidateQueryEmbedding(QueryEmbedding query)
@@ -208,6 +254,8 @@ internal sealed class SemanticKnowledgeStore(
                 await _advancedSearch.UpsertSourcesAsync(document.Id, SemanticEntityKind.Document, BuildDocumentLexicalSources(document, schema), cancellationToken).ConfigureAwait(false);
             }
         }
+        if (_advancedSearch.LexicalSearchAvailable && requiresRebuild && _advancedSearch is IKnowledgeLexicalIndexLifecycle lifecycle)
+            await lifecycle.CompleteRebuildAsync(cancellationToken).ConfigureAwait(false);
         return capabilities with
         {
             LexicalSearchSupported = _advancedSearch.LexicalSearchAvailable,
@@ -244,10 +292,10 @@ internal sealed class SemanticKnowledgeStore(
     {
         var schema = await storage.GetSchemaAsync(document.SchemaId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Migrated document {document.Id} references missing schema {document.SchemaId}.");
         var input = new KnowledgeDocumentInput { Id = document.Id, ExternalId = document.ExternalId, KnowledgeBaseId = document.KnowledgeBaseId, CollectionId = document.CollectionId, SchemaId = document.SchemaId, Title = document.Title, Description = document.Description, Tags = document.Tags, Values = document.Values };
-        ValidateDocument(input, schema);
-        var normalized = CreateDocumentRecord(input, document.Id);
-        await storage.UpsertDocumentAsync(normalized, await BuildSemanticSourcesAsync(normalized, schema, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
-        if (_advancedSearch is not null) await _advancedSearch.UpsertSourcesAsync(normalized.Id, SemanticEntityKind.Document, BuildDocumentLexicalSources(normalized, schema), cancellationToken).ConfigureAwait(false);
+        var normalizedInput = KnowledgeDocumentCanonicalization.Normalize(input);
+        ValidateDocument(normalizedInput, schema);
+        var normalized = KnowledgeDocumentCanonicalization.CreateRecord(normalizedInput, document.Id, schema);
+        await PersistDocumentAsync(normalized, schema, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task RebuildEmbeddingGenerationAsync(CancellationToken cancellationToken)
@@ -319,12 +367,6 @@ internal sealed class SemanticKnowledgeStore(
         destination.Add(new LexicalSourceRecord { Id = Guid.NewGuid(), KnowledgeBaseId = knowledgeBaseId, CollectionId = collectionId, ItemId = itemId, EntityKind = kind, DocumentId = documentId, FieldId = fieldId, FieldKey = fieldKey, Text = text });
     }
 
-    private static KnowledgeDocumentRecord CreateDocumentRecord(KnowledgeDocumentInput input, Guid id)
-    {
-        var normalizedInput = new KnowledgeDocumentInput { Id = id, ExternalId = input.ExternalId, KnowledgeBaseId = input.KnowledgeBaseId, CollectionId = input.CollectionId, SchemaId = input.SchemaId, Title = input.Title, Description = input.Description, Tags = NormalizeTags(input.Tags), Values = input.Values.ToDictionary(x => KnowledgeSchemaBuilder.NormalizeKey(x.Key), x => x.Value, StringComparer.OrdinalIgnoreCase) };
-        return new KnowledgeDocumentRecord { Id = id, ExternalId = normalizedInput.ExternalId, KnowledgeBaseId = normalizedInput.KnowledgeBaseId, CollectionId = normalizedInput.CollectionId, SchemaId = normalizedInput.SchemaId, Title = normalizedInput.Title, Description = normalizedInput.Description, Tags = normalizedInput.Tags, Values = normalizedInput.Values, SourceHash = KnowledgeSourceHash.Compute(normalizedInput) };
-    }
-
     private static string? GetText(KnowledgeDocumentRecord document, KnowledgeSchemaField field) => field.Key switch { KnowledgeSystemFields.Title => document.Title, KnowledgeSystemFields.Description => document.Description, KnowledgeSystemFields.Tags => string.Join("\n", document.Tags), _ => document.Values.TryGetValue(field.Key, out var value) ? value.ToSemanticText() : null };
     private static void ValidateDocument(KnowledgeDocumentInput document, KnowledgeSchemaDefinition schema)
     {
@@ -333,5 +375,4 @@ internal sealed class SemanticKnowledgeStore(
         foreach (var field in schema.Fields.Where(x => !x.System)) { var present = document.Values.TryGetValue(field.Key, out var value); if (field.Required && !present) throw new InvalidOperationException($"Required field '{field.Key}' is missing."); if (present && value.Type != field.Type) throw new InvalidOperationException($"Field '{field.Key}' expects {field.Type} but received {value.Type}."); }
         foreach (var key in document.Values.Keys) _ = schema.GetField(key);
     }
-    private static IReadOnlyList<string> NormalizeTags(IEnumerable<string> tags) => tags.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 }

@@ -64,6 +64,7 @@ public interface IKnowledgeSynchronizationService
 internal sealed class KnowledgeSynchronizationService(
     SemanticKnowledgeOptions options,
     ISemanticKnowledgeStore store,
+    SemanticKnowledgeStore coreStore,
     IKnowledgeStorageProvider storage,
     IKnowledgeEmbeddingProvider embeddings,
     IEnumerable<IKnowledgeCollectionSnapshotProvider> snapshotProviders) : IKnowledgeSynchronizationService
@@ -123,7 +124,9 @@ internal sealed class KnowledgeSynchronizationService(
         CancellationToken cancellationToken)
     {
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var existingRecords = await storage.GetDocumentsAsync(knowledgeBaseId, cancellationToken).ConfigureAwait(false);
+        var schema = await storage.GetSchemaAsync(schemaId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Schema {schemaId} is not registered.");
+        var existingRecords = await storage.GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
         var existing = existingRecords
             .Where(document => document.CollectionId == collectionId && !string.IsNullOrWhiteSpace(document.ExternalId))
             .ToDictionary(document => document.ExternalId!, StringComparer.Ordinal);
@@ -141,9 +144,11 @@ internal sealed class KnowledgeSynchronizationService(
                 throw new InvalidOperationException($"The synchronization stream contains duplicate ExternalId '{incoming.ExternalId}'.");
 
             existing.TryGetValue(incoming.ExternalId, out var old);
-            var input = ToInput(knowledgeBaseId, collectionId, schemaId, incoming, old?.Id);
-            if (old is not null && KnowledgeSourceHash.Compute(input) == old.SourceHash)
+            var input = KnowledgeDocumentCanonicalization.Normalize(ToInput(knowledgeBaseId, collectionId, schemaId, incoming, old?.Id));
+            ValidateDocument(input, schema);
+            if (old is not null && KnowledgeSourceHash.Compute(input, schema) == old.SourceHash)
             {
+                await coreStore.RepairDocumentLexicalIndexAsync(old, cancellationToken).ConfigureAwait(false);
                 unchanged++;
                 continue;
             }
@@ -179,15 +184,7 @@ internal sealed class KnowledgeSynchronizationService(
         var schema = await storage.GetSchemaAsync(schemaId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Schema {schemaId} is not registered.");
 
-        var collectionDocuments = (await storage.GetDocumentsAsync(knowledgeBaseId, cancellationToken).ConfigureAwait(false))
-            .Where(document => document.CollectionId == collectionId)
-            .ToArray();
-        var existing = collectionDocuments
-            .Where(document => !string.IsNullOrWhiteSpace(document.ExternalId))
-            .ToDictionary(document => document.ExternalId!, StringComparer.Ordinal);
-        var unkeyed = collectionDocuments.Where(document => string.IsNullOrWhiteSpace(document.ExternalId)).ToArray();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
+        // Capture the provider's conflict baseline before reading the canonical records used for reuse decisions.
         var snapshot = await provider.BeginCollectionSnapshotAsync(knowledgeBaseId, collectionId, schemaId, options.SourceRevision!, cancellationToken).ConfigureAwait(false);
         var inserted = 0;
         var updated = 0;
@@ -195,6 +192,11 @@ internal sealed class KnowledgeSynchronizationService(
 
         try
         {
+            var collectionDocuments = await storage.GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken).ConfigureAwait(false);
+            var existing = collectionDocuments
+                .Where(document => !string.IsNullOrWhiteSpace(document.ExternalId))
+                .ToDictionary(document => document.ExternalId!, StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             await foreach (var incoming in documents.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(incoming.ExternalId);
@@ -202,12 +204,13 @@ internal sealed class KnowledgeSynchronizationService(
                     throw new InvalidOperationException($"The synchronization stream contains duplicate ExternalId '{incoming.ExternalId}'.");
 
                 existing.TryGetValue(incoming.ExternalId, out var old);
-                var input = ToInput(knowledgeBaseId, collectionId, schemaId, incoming, old?.Id);
-                var record = CreateDocumentRecord(input, old?.Id ?? Guid.NewGuid());
+                var input = KnowledgeDocumentCanonicalization.Normalize(ToInput(knowledgeBaseId, collectionId, schemaId, incoming, old?.Id));
+                var record = KnowledgeDocumentCanonicalization.CreateRecord(input, old?.Id ?? Guid.NewGuid(), schema);
                 ValidateDocument(input, schema);
 
                 if (old is not null && string.Equals(record.SourceHash, old.SourceHash, StringComparison.Ordinal))
                 {
+                    await coreStore.RepairDocumentLexicalIndexAsync(old, cancellationToken).ConfigureAwait(false);
                     await provider.StageExistingCollectionSnapshotDocumentAsync(snapshot, old.Id, cancellationToken).ConfigureAwait(false);
                     unchanged++;
                     continue;
@@ -224,10 +227,7 @@ internal sealed class KnowledgeSynchronizationService(
                 if (old is null) inserted++; else updated++;
             }
 
-            // Locally-authored/non-external documents are outside the source's reconciliation namespace and always survive.
-            foreach (var document in unkeyed)
-                await provider.StageExistingCollectionSnapshotDocumentAsync(snapshot, document.Id, cancellationToken).ConfigureAwait(false);
-
+            // Local documents remain live throughout staging; publication preserves their latest canonical/index rows.
             if (!options.DeleteMissing)
             {
                 foreach (var pair in existing)
@@ -249,9 +249,10 @@ internal sealed class KnowledgeSynchronizationService(
                 PublishedAt = state.PublishedAt
             };
         }
-        catch
+        catch (Exception failure)
         {
-            await provider.AbortCollectionSnapshotAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+            try { await provider.AbortCollectionSnapshotAsync(snapshot, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception cleanupFailure) { throw new AggregateException("Snapshot failed and its staging cleanup also failed.", failure, cleanupFailure); }
             throw;
         }
     }
@@ -299,37 +300,6 @@ internal sealed class KnowledgeSynchronizationService(
         Tags = incoming.Tags,
         Values = incoming.Values
     };
-
-    private static KnowledgeDocumentRecord CreateDocumentRecord(KnowledgeDocumentInput input, Guid id)
-    {
-        var tags = input.Tags.Where(tag => !string.IsNullOrWhiteSpace(tag)).Select(tag => tag.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var values = input.Values.ToDictionary(pair => KnowledgeSchemaBuilder.NormalizeKey(pair.Key), pair => pair.Value, StringComparer.OrdinalIgnoreCase);
-        var normalized = new KnowledgeDocumentInput
-        {
-            Id = id,
-            ExternalId = input.ExternalId,
-            KnowledgeBaseId = input.KnowledgeBaseId,
-            CollectionId = input.CollectionId,
-            SchemaId = input.SchemaId,
-            Title = input.Title,
-            Description = input.Description,
-            Tags = tags,
-            Values = values
-        };
-        return new KnowledgeDocumentRecord
-        {
-            Id = id,
-            ExternalId = normalized.ExternalId,
-            KnowledgeBaseId = normalized.KnowledgeBaseId,
-            CollectionId = normalized.CollectionId,
-            SchemaId = normalized.SchemaId,
-            Title = normalized.Title,
-            Description = normalized.Description,
-            Tags = tags,
-            Values = values,
-            SourceHash = KnowledgeSourceHash.Compute(normalized)
-        };
-    }
 
     private static string? GetText(KnowledgeDocumentRecord document, KnowledgeSchemaField field) => field.Key switch
     {

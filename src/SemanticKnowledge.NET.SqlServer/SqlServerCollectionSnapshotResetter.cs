@@ -42,6 +42,11 @@ internal sealed class SqlServerCollectionSnapshotResetter(SemanticKnowledgeSqlSe
         {
             deleteStage.Parameters.AddWithValue("@snapshot", staged.Value); await deleteStage.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        await using (var deleteBaseline = new SqlCommand($"IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_baseline]',N'U') IS NOT NULL DELETE FROM {schema}.[sk_collection_snapshot_baseline] WHERE snapshot_id=@snapshot", connection, transaction))
+        {
+            deleteBaseline.Parameters.AddWithValue("@snapshot", staged.Value);
+            await deleteBaseline.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
         await using (var clear = new SqlCommand($"UPDATE {schema}.[sk_collection_snapshot_state] SET staging_snapshot_id=NULL,staging_source_revision=NULL,staging_schema_id=NULL,staging_started_at=NULL WHERE collection_id=@collection AND staging_snapshot_id=@snapshot", connection, transaction))
         {
             clear.Parameters.AddWithValue("@collection", collectionId); clear.Parameters.AddWithValue("@snapshot", staged.Value); await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -54,7 +59,7 @@ internal sealed class SqlServerCollectionSnapshotResetter(SemanticKnowledgeSqlSe
         await using var connection = new SqlConnection(options.ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         var schema = $"[{options.Schema.Replace("]", "]]", StringComparison.Ordinal)}]";
-        await using var command = new SqlCommand($"IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_documents]',N'U') IS NOT NULL DROP TABLE {schema}.[sk_collection_snapshot_documents]; IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_state]',N'U') IS NOT NULL DROP TABLE {schema}.[sk_collection_snapshot_state];", connection);
+        await using var command = new SqlCommand($"IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_baseline]',N'U') IS NOT NULL DROP TABLE {schema}.[sk_collection_snapshot_baseline]; IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_documents]',N'U') IS NOT NULL DROP TABLE {schema}.[sk_collection_snapshot_documents]; IF OBJECT_ID(N'{schema}.[sk_collection_snapshot_state]',N'U') IS NOT NULL DROP TABLE {schema}.[sk_collection_snapshot_state];", connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 }
