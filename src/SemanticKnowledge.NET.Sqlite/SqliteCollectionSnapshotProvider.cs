@@ -123,7 +123,7 @@ internal sealed class SqliteCollectionSnapshotProvider(SemanticKnowledgeSqliteOp
         await foreach (var payload in ReadChangedPayloadsAsync(connection, transaction, snapshot.SnapshotId, cancellationToken).ConfigureAwait(false))
         {
             var prepared = KnowledgeSnapshotPayloadSerializer.Deserialize(payload);
-            await UpsertLivePreparedAsync(connection, transaction, metadata, prepared, cancellationToken).ConfigureAwait(false);
+            await UpsertLivePreparedAsync(connection, transaction, metadata, snapshot.SnapshotId, prepared, cancellationToken).ConfigureAwait(false);
         }
 
         if (await LexicalTableExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
@@ -375,24 +375,41 @@ internal sealed class SqliteCollectionSnapshotProvider(SemanticKnowledgeSqliteOp
         await ExecuteAsync(connection, transaction, "DELETE FROM sk_documents WHERE id=$id", cancellationToken, ("$id", documentId.ToString("D"))).ConfigureAwait(false);
     }
 
-    private static async Task UpsertLivePreparedAsync(SqliteConnection connection, SqliteTransaction transaction, VectorMetadata metadata, KnowledgePreparedSnapshotDocument prepared, CancellationToken cancellationToken)
+    private static async Task UpsertLivePreparedAsync(SqliteConnection connection, SqliteTransaction transaction, VectorMetadata metadata, Guid snapshotId, KnowledgePreparedSnapshotDocument prepared, CancellationToken cancellationToken)
     {
         var document = prepared.Document;
-        await ExecuteAsync(connection, transaction, "DELETE FROM sk_semantic_sources WHERE item_id=$id AND entity_kind=$kind", cancellationToken, ("$id", document.Id.ToString("D")), ("$kind", (int)SemanticEntityKind.Document)).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(metadata.VectorTable)) await ExecuteAsync(connection, transaction, $"DELETE FROM {Quote(metadata.VectorTable)} WHERE item_id=$id AND item_kind='document'", cancellationToken, ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, "DELETE FROM sk_document_tags WHERE document_id=$id", cancellationToken, ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, "DELETE FROM sk_document_values WHERE document_id=$id", cancellationToken, ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
-
-        await using (var command = connection.CreateCommand())
+        // Acquire the canonical ID before touching derived rows. A new ID that another Collection
+        // inserts concurrently must fail rather than be taken over by this snapshot.
+        await using (var command = new SqliteCommand($"INSERT INTO sk_documents(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES($id,$external,$kb,$collection,$schema,$title,$description,$hash) ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id,schema_id=excluded.schema_id,title=excluded.title,description=excluded.description,source_hash=excluded.source_hash WHERE sk_documents.knowledge_base_id=$kb AND sk_documents.collection_id=$collection AND EXISTS(SELECT 1 FROM {BaselineTable} b WHERE b.snapshot_id=$snapshot AND b.document_id=excluded.id)", connection, transaction))
         {
-            command.Transaction = transaction;
-            command.CommandText = "INSERT INTO sk_documents(id,external_id,knowledge_base_id,collection_id,schema_id,title,description,source_hash) VALUES($id,$external,$kb,$collection,$schema,$title,$description,$hash) ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id,knowledge_base_id=excluded.knowledge_base_id,collection_id=excluded.collection_id,schema_id=excluded.schema_id,title=excluded.title,description=excluded.description,source_hash=excluded.source_hash";
-            command.Parameters.AddWithValue("$id", document.Id.ToString("D")); command.Parameters.AddWithValue("$external", (object?)document.ExternalId ?? DBNull.Value); command.Parameters.AddWithValue("$kb", document.KnowledgeBaseId.ToString("D")); command.Parameters.AddWithValue("$collection", document.CollectionId.ToString("D")); command.Parameters.AddWithValue("$schema", document.SchemaId.ToString("D")); command.Parameters.AddWithValue("$title", document.Title); command.Parameters.AddWithValue("$description", document.Description); command.Parameters.AddWithValue("$hash", (object?)document.SourceHash ?? DBNull.Value);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            command.Parameters.AddWithValue("$snapshot", snapshotId.ToString("D"));
+            command.Parameters.AddWithValue("$id", document.Id.ToString("D"));
+            command.Parameters.AddWithValue("$external", (object?)document.ExternalId ?? DBNull.Value);
+            command.Parameters.AddWithValue("$kb", document.KnowledgeBaseId.ToString("D"));
+            command.Parameters.AddWithValue("$collection", document.CollectionId.ToString("D"));
+            command.Parameters.AddWithValue("$schema", document.SchemaId.ToString("D"));
+            command.Parameters.AddWithValue("$title", document.Title);
+            command.Parameters.AddWithValue("$description", document.Description);
+            command.Parameters.AddWithValue("$hash", (object?)document.SourceHash ?? DBNull.Value);
+            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                throw new InvalidOperationException("A staged document ID was concurrently claimed or moved. No snapshot changes were published.");
         }
-        foreach (var tag in document.Tags) await ExecuteAsync(connection, transaction, "INSERT INTO sk_document_tags(document_id,tag) VALUES($id,$tag)", cancellationToken, ("$id", document.Id.ToString("D")), ("$tag", tag)).ConfigureAwait(false);
-        foreach (var pair in document.Values) await InsertValueAsync(connection, transaction, document.Id, pair.Key, pair.Value, cancellationToken).ConfigureAwait(false);
-        foreach (var source in prepared.SemanticSources) await InsertSemanticAsync(connection, transaction, metadata, source, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, $"DELETE FROM sk_semantic_sources WHERE item_id=$id AND entity_kind=$kind", cancellationToken,
+            ("$id", document.Id.ToString("D")), ("$kind", (int)SemanticEntityKind.Document)).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(metadata.VectorTable))
+            await ExecuteAsync(connection, transaction, $"DELETE FROM {Quote(metadata.VectorTable)} WHERE item_id=$id AND item_kind='document'", cancellationToken,
+                ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, $"DELETE FROM sk_document_tags WHERE document_id=$id", cancellationToken,
+            ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, $"DELETE FROM sk_document_values WHERE document_id=$id", cancellationToken,
+            ("$id", document.Id.ToString("D"))).ConfigureAwait(false);
+        foreach (var tag in document.Tags)
+            await ExecuteAsync(connection, transaction, $"INSERT INTO sk_document_tags(document_id,tag) VALUES($id,$tag)", cancellationToken,
+                ("$id", document.Id.ToString("D")), ("$tag", tag)).ConfigureAwait(false);
+        foreach (var pair in document.Values)
+            await InsertValueAsync(connection, transaction, document.Id, pair.Key, pair.Value, cancellationToken).ConfigureAwait(false);
+        foreach (var source in prepared.SemanticSources)
+            await InsertSemanticAsync(connection, transaction, metadata, source, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task InsertSemanticAsync(SqliteConnection connection, SqliteTransaction transaction, VectorMetadata metadata, SemanticSourceRecord source, CancellationToken cancellationToken)
@@ -499,12 +516,12 @@ internal sealed class SqliteCollectionSnapshotProvider(SemanticKnowledgeSqliteOp
         }
         if (current.Count != baseline.Count || baseline.Any(pair => !current.TryGetValue(pair.Key, out var live) || live != pair.Value))
             throw new InvalidOperationException($"Collection {snapshot.CollectionId} changed after snapshot staging began. No snapshot changes were published; retry synchronization.");
-        await using var ownership = new SqliteCommand($"SELECT COUNT(*) FROM sk_documents d JOIN {StagingTable} s ON s.document_id=d.id WHERE s.snapshot_id=$snapshot AND (d.collection_id<>$collection OR d.knowledge_base_id<>$kb)", connection, transaction);
+        await using var ownership = new SqliteCommand($"SELECT COUNT(*) FROM sk_documents d JOIN {StagingTable} s ON s.document_id=d.id WHERE s.snapshot_id=$snapshot AND (d.collection_id<>$collection OR d.knowledge_base_id<>$kb OR NOT EXISTS (SELECT 1 FROM {BaselineTable} b WHERE b.snapshot_id=$snapshot AND b.document_id=d.id))", connection, transaction);
         ownership.Parameters.AddWithValue("$snapshot", snapshot.SnapshotId.ToString("D"));
         ownership.Parameters.AddWithValue("$collection", snapshot.CollectionId.ToString("D"));
         ownership.Parameters.AddWithValue("$kb", snapshot.KnowledgeBaseId.ToString("D"));
         if (Convert.ToInt32(await ownership.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 0)
-            throw new InvalidOperationException("A staged document ID belongs to another Collection or KnowledgeBase.");
+            throw new InvalidOperationException("A staged document ID belongs to a local document, another Collection, or another KnowledgeBase.");
     }
 
     private static async Task DeleteSnapshotRowsAsync(SqliteConnection connection, SqliteTransaction transaction, Guid snapshotId, CancellationToken cancellationToken)

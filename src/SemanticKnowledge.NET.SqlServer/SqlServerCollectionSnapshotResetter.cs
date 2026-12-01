@@ -18,6 +18,11 @@ internal sealed class SqlServerCollectionSnapshotResetter(SemanticKnowledgeSqlSe
         }
 
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var collectionLock = new SqlCommand($"SELECT id FROM {schema}.[sk_collections] WITH (UPDLOCK,HOLDLOCK) WHERE id=@collection", connection, transaction))
+        {
+            collectionLock.Parameters.AddWithValue("@collection", collectionId);
+            await collectionLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
         Guid? staged;
         await using (var read = new SqlCommand($"SELECT staging_snapshot_id FROM {schema}.[sk_collection_snapshot_state] WITH (UPDLOCK,HOLDLOCK) WHERE collection_id=@collection", connection, transaction))
         {

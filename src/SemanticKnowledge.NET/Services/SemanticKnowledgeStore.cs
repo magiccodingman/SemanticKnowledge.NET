@@ -142,7 +142,9 @@ internal sealed class SemanticKnowledgeStore(
             var document = query.PostFilter is null
                 ? await storage.GetDocumentMetadataAsync(candidate.DocumentId, cancellationToken).ConfigureAwait(false)
                 : await storage.GetDocumentAsync(candidate.DocumentId, cancellationToken).ConfigureAwait(false);
-            if (document is null || !KnowledgeFilterEvaluator.Matches(query.PostFilter, document)) continue;
+            if (document is null || document.KnowledgeBaseId != query.KnowledgeBaseId) continue;
+            if (query.Mode == KnowledgeSearchMode.Scoped && !query.IncludeDescendants && !query.CollectionIds.Contains(document.CollectionId)) continue;
+            if (!KnowledgeFilterEvaluator.Matches(query.PostFilter, document)) continue;
             hits.Add(new KnowledgeSearchHit
             {
                 DocumentId = document.Id,

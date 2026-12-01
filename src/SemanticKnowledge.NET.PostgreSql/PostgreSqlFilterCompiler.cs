@@ -31,7 +31,7 @@ internal static class PostgreSqlFilterCompiler
 
     private static string CompileComparison(KnowledgeComparisonFilter filter, List<NpgsqlParameter> parameters, ParameterState state)
     {
-        var fieldKey = KnowledgeSchemaBuilder.NormalizeKey(filter.FieldKey);
+        var fieldKey = KnowledgeFilters.NormalizeFieldKey(filter.FieldKey);
         if (filter.Operator == KnowledgeFilterOperator.TagContains)
         {
             var tag = filter.Value ?? throw new InvalidOperationException("TagContains requires a text value.");
@@ -78,7 +78,7 @@ internal static class PostgreSqlFilterCompiler
         var parameter = Add(parameters, state, value);
         if (value.Type == KnowledgeFieldType.Text)
         {
-            return $"UPPER({column}) COLLATE \"C\" {Operator(op)} UPPER({parameter}) COLLATE \"C\"";
+            return $"UPPER({column} COLLATE \"C\") COLLATE \"C\" {Operator(op)} UPPER({parameter} COLLATE \"C\") COLLATE \"C\"";
         }
         return $"{column} {Operator(op)} {parameter}";
     }

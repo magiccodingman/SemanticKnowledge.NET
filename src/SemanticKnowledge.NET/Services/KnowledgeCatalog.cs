@@ -15,7 +15,7 @@ internal sealed class KnowledgeCatalog(
     ISemanticKnowledgeStore store,
     IKnowledgeArchiveStorage catalogStorage,
     IKnowledgeStorageProvider storage,
-    IKnowledgeEmbeddingProvider embeddings,
+    KnowledgeEmbeddingReuse embeddingReuse,
     IEnumerable<IKnowledgeAdvancedSearchProvider> advancedSearchProviders) : IKnowledgeCatalog
 {
     private static readonly Guid CollectionTitleFieldId = new("b6a961c4-71a2-41e8-9ab4-8cb51e223201");
@@ -91,7 +91,7 @@ internal sealed class KnowledgeCatalog(
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        foreach (var embedding in await embeddings.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false))
+        foreach (var embedding in await embeddingReuse.EmbedDocumentAsync(text, cancellationToken).ConfigureAwait(false))
             destination.Add(new SemanticSourceRecord
             {
                 Id = Guid.NewGuid(),

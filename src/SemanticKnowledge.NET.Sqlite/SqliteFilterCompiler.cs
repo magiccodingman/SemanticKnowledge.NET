@@ -31,7 +31,7 @@ internal static class SqliteFilterCompiler
 
     private static string CompileComparison(KnowledgeComparisonFilter filter, List<SqliteParameter> parameters, ParameterState state)
     {
-        var fieldKey = KnowledgeSchemaBuilder.NormalizeKey(filter.FieldKey);
+        var fieldKey = KnowledgeFilters.NormalizeFieldKey(filter.FieldKey);
         if (filter.Operator == KnowledgeFilterOperator.TagContains)
         {
             var tag = filter.Value ?? throw new InvalidOperationException("TagContains requires a text value.");

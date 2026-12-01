@@ -20,6 +20,11 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
         }
 
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var collectionLock = new NpgsqlCommand($"SELECT id FROM {schema}.\"sk_collections\" WHERE id=@collection FOR UPDATE", connection, transaction))
+        {
+            collectionLock.Parameters.AddWithValue("collection", collectionId);
+            await collectionLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
         Guid? staged;
         await using (var read = new NpgsqlCommand($"SELECT staging_snapshot_id FROM {schema}.\"sk_collection_snapshot_state\" WHERE collection_id=@collection FOR UPDATE", connection, transaction))
         {

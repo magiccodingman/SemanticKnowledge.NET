@@ -10,15 +10,15 @@ public sealed record KnowledgeNotFilter(KnowledgeFilter Filter) : KnowledgeFilte
 
 public static class KnowledgeFilters
 {
-    public static KnowledgeFilter Eq(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.Equal, value);
-    public static KnowledgeFilter Ne(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.NotEqual, value);
-    public static KnowledgeFilter Gt(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.GreaterThan, value);
-    public static KnowledgeFilter Gte(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.GreaterThanOrEqual, value);
-    public static KnowledgeFilter Lt(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.LessThan, value);
-    public static KnowledgeFilter Lte(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.LessThanOrEqual, value);
-    public static KnowledgeFilter IsNull(string field) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.IsNull);
-    public static KnowledgeFilter IsNotNull(string field) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.IsNotNull);
-    public static KnowledgeFilter In(string field, params KnowledgeValue[] values) => new KnowledgeComparisonFilter(Normalize(field), KnowledgeFilterOperator.In, Values: values);
+    public static KnowledgeFilter Eq(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.Equal, value);
+    public static KnowledgeFilter Ne(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.NotEqual, value);
+    public static KnowledgeFilter Gt(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.GreaterThan, value);
+    public static KnowledgeFilter Gte(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.GreaterThanOrEqual, value);
+    public static KnowledgeFilter Lt(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.LessThan, value);
+    public static KnowledgeFilter Lte(string field, KnowledgeValue value) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.LessThanOrEqual, value);
+    public static KnowledgeFilter IsNull(string field) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.IsNull);
+    public static KnowledgeFilter IsNotNull(string field) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.IsNotNull);
+    public static KnowledgeFilter In(string field, params KnowledgeValue[] values) => new KnowledgeComparisonFilter(NormalizeFieldKey(field), KnowledgeFilterOperator.In, Values: values);
     public static KnowledgeFilter HasTag(string tag) => new KnowledgeComparisonFilter(KnowledgeSystemFields.Tags, KnowledgeFilterOperator.TagContains, KnowledgeValue.From(tag));
     public static KnowledgeFilter And(params KnowledgeFilter[] filters) => new KnowledgeAndFilter(filters);
     public static KnowledgeFilter Or(params KnowledgeFilter[] filters) => new KnowledgeOrFilter(filters);
@@ -29,7 +29,8 @@ public static class KnowledgeFilters
         if (right is null) return left;
         return left is KnowledgeAndFilter existing ? new KnowledgeAndFilter(existing.Filters.Append(right).ToArray()) : And(left, right);
     }
-    private static string Normalize(string field) => KnowledgeSchemaBuilder.NormalizeKey(field);
+    /// <summary>Normalizes a schema/filter field key consistently for provider SQL compilation.</summary>
+    public static string NormalizeFieldKey(string field) => KnowledgeSchemaBuilder.NormalizeKey(field);
 }
 
 internal static class KnowledgeFilterEvaluator

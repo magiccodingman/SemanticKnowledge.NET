@@ -116,6 +116,33 @@ public sealed class SnapshotAuditTests
         Assert.Empty(await fixture.Storage.GetDocumentsAsync(fixture.Kb.Id, ct));
     }
 
+    [Fact]
+    public async Task Explicit_snapshot_document_id_cannot_replace_a_live_local_document()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var localId = await fixture.Store.UpsertDocumentAsync(new KnowledgeDocumentInput
+        {
+            KnowledgeBaseId = fixture.Kb.Id, CollectionId = fixture.Collection.Id, SchemaId = fixture.Schema.Id,
+            Title = "localcollisionmarker"
+        }, ct);
+        var snapshots = fixture.Provider.GetRequiredService<IKnowledgeCollectionSnapshotProvider>();
+        var snapshot = await snapshots.BeginCollectionSnapshotAsync(fixture.Kb.Id, fixture.Collection.Id, fixture.Schema.Id, "collision", ct);
+        await snapshots.StageCollectionSnapshotDocumentAsync(snapshot, new KnowledgePreparedSnapshotDocument
+        {
+            Document = new KnowledgeDocumentRecord
+            {
+                Id = localId, ExternalId = "external-collision", KnowledgeBaseId = fixture.Kb.Id,
+                CollectionId = fixture.Collection.Id, SchemaId = fixture.Schema.Id, Title = "unexpectedreplacement"
+            }
+        }, ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => snapshots.PublishCollectionSnapshotAsync(snapshot, ct));
+        Assert.Equal("localcollisionmarker", (await fixture.Store.GetDocumentAsync(localId, ct))!.Title);
+        Assert.Contains(await fixture.Store.SearchAsync(KnowledgeSearchQuery.Create(fixture.Kb.Id, "localcollisionmarker").Lexical(KnowledgeSearchField.Title()), ct),
+            hit => hit.DocumentId == localId);
+        await snapshots.AbortCollectionSnapshotAsync(snapshot, ct);
+    }
+
     private static ExternalKnowledgeDocumentInput Page(string id, string title) => new() { ExternalId = id, Title = title };
     private static async IAsyncEnumerable<ExternalKnowledgeDocumentInput> Pages(params ExternalKnowledgeDocumentInput[] pages)
     {

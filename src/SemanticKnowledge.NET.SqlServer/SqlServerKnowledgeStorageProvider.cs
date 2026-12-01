@@ -222,11 +222,7 @@ internal sealed class SqlServerKnowledgeStorageProvider(
                     if (name.StartsWith("sk_vectors_", StringComparison.Ordinal) && Guid.TryParseExact(name[11..], "N", out _)) vectorTables.Add(name);
                 }
             }
-            await using (var fullText = new SqlCommand($"IF EXISTS (SELECT 1 FROM sys.fulltext_indexes WHERE object_id=OBJECT_ID(@table)) DROP FULLTEXT INDEX ON {Q("sk_lexical_sources")}", connection, transaction))
-            {
-                fullText.Parameters.AddWithValue("@table", Q("sk_lexical_sources"));
-                await fullText.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
+            // DROP TABLE removes its indexes transactionally; explicit DROP FULLTEXT INDEX is not allowed in a user transaction.
             foreach (var table in vectorTables)
                 await ExecuteAsync(connection, transaction, $"DROP TABLE IF EXISTS {Q(table)}", cancellationToken).ConfigureAwait(false);
             // This inventory is library-owned; a configured schema may contain unrelated application objects.

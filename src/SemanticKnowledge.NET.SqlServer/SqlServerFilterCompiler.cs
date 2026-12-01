@@ -31,7 +31,7 @@ internal static class SqlServerFilterCompiler
 
     private static string CompileComparison(KnowledgeComparisonFilter filter, string schema, List<SqlParameter> parameters, ParameterState state)
     {
-        var fieldKey = KnowledgeSchemaBuilder.NormalizeKey(filter.FieldKey);
+        var fieldKey = KnowledgeFilters.NormalizeFieldKey(filter.FieldKey);
         if (filter.Operator == KnowledgeFilterOperator.TagContains)
         {
             var tag = filter.Value ?? throw new InvalidOperationException("TagContains requires a text value.");
@@ -79,8 +79,8 @@ internal static class SqlServerFilterCompiler
         var parameter = Add(parameters, state, value);
         if (value.Type == KnowledgeFieldType.Text)
         {
-            var left = $"UPPER({column}) COLLATE Latin1_General_100_BIN2";
-            var right = $"UPPER({parameter}) COLLATE Latin1_General_100_BIN2";
+            var left = $"UPPER({column} COLLATE Latin1_General_100_BIN2) COLLATE Latin1_General_100_BIN2";
+            var right = $"UPPER({parameter} COLLATE Latin1_General_100_BIN2) COLLATE Latin1_General_100_BIN2";
             var equal = $"{left}={right}";
             if (op == KnowledgeFilterOperator.Equal)
                 return $"({equal} AND DATALENGTH({left})=DATALENGTH({right}))";
