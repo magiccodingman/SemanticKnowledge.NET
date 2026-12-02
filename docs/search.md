@@ -94,6 +94,8 @@ var query = KnowledgeSearchQuery.Create(kb.Id, "restore postgres backup")
 var hits = await store.SearchAsync(query);
 ```
 
+A lexical stage's candidate count bounds the distinct document list after its field rankings are fused. Each field may overfetch up to that count internally, but adding fields does not multiply the number of documents contributed by the stage. Smart lexical routing applies the same fused-stage cap; changing an existing plan that relied on the previous larger union can change which Collections are routed.
+
 Multiple semantic stages and multiple lexical stages are valid. This is useful when, for example, identity fields and long-form content should have different candidate budgets or filters.
 
 ### Field weights
@@ -138,6 +140,8 @@ query.Global();
 query.Scoped([collection.Id], includeDescendants: true);
 query.Smart();
 ```
+
+An explicit Collection list remains a hard scope even if `Smart()` is called afterward. A scope containing only missing/deleted Collection IDs returns no documents. Smart routing with no explicit scope keeps its existing global fallback when no route is found.
 
 For Smart search, Collection Title, Description, and Tags participate in routing. A hybrid plan unions relevant Collections discovered by semantic and lexical routing before document retrieval.
 

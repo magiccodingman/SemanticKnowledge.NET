@@ -4,6 +4,7 @@ namespace SemanticKnowledge.Sqlite;
 
 internal sealed class SqliteCollectionSnapshotResetter(SemanticKnowledgeSqliteOptions options) :
     IKnowledgeCollectionSnapshotResetter,
+    IKnowledgeTransactionalSnapshotResetter,
     IKnowledgeCollectionSnapshotRecoveryProvider
 {
     public async Task DiscardStagedCollectionSnapshotAsync(Guid collectionId, Guid? expectedSnapshotId = null, CancellationToken cancellationToken = default)
@@ -48,6 +49,19 @@ internal sealed class SqliteCollectionSnapshotResetter(SemanticKnowledgeSqliteOp
         {
             deleteStage.Transaction = transaction; deleteStage.CommandText = "DELETE FROM sk_collection_snapshot_documents WHERE snapshot_id=$snapshot"; deleteStage.Parameters.AddWithValue("$snapshot", staged.Value.ToString("D")); await deleteStage.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        await using (var baselineExists = connection.CreateCommand())
+        {
+            baselineExists.Transaction = transaction;
+            baselineExists.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sk_collection_snapshot_baseline'";
+            if (Convert.ToInt32(await baselineExists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) != 0)
+            {
+                await using var deleteBaseline = connection.CreateCommand();
+                deleteBaseline.Transaction = transaction;
+                deleteBaseline.CommandText = "DELETE FROM sk_collection_snapshot_baseline WHERE snapshot_id=$snapshot";
+                deleteBaseline.Parameters.AddWithValue("$snapshot", staged.Value.ToString("D"));
+                await deleteBaseline.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
         await using (var clear = connection.CreateCommand())
         {
             clear.Transaction = transaction; clear.CommandText = "UPDATE sk_collection_snapshot_state SET staging_snapshot_id=NULL,staging_source_revision=NULL,staging_schema_id=NULL,staging_started_at=NULL WHERE collection_id=$collection AND staging_snapshot_id=$snapshot"; clear.Parameters.AddWithValue("$collection", collectionId.ToString("D")); clear.Parameters.AddWithValue("$snapshot", staged.Value.ToString("D")); await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -60,7 +74,7 @@ internal sealed class SqliteCollectionSnapshotResetter(SemanticKnowledgeSqliteOp
         await using var connection = new SqliteConnection(options.ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = "DROP TABLE IF EXISTS sk_collection_snapshot_documents; DROP TABLE IF EXISTS sk_collection_snapshot_state;";
+        command.CommandText = "DROP TABLE IF EXISTS sk_collection_snapshot_baseline; DROP TABLE IF EXISTS sk_collection_snapshot_documents; DROP TABLE IF EXISTS sk_collection_snapshot_state;";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 }
