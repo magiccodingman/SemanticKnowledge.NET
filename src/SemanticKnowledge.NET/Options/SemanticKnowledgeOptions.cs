@@ -25,11 +25,14 @@ public sealed class SemanticKnowledgeEmbeddingOptions
     /// <summary>Null means use the embedding provider's native dimensions.</summary>
     public int? OutputDimensions { get; set; }
     public VectorStoragePreference Storage { get; set; } = VectorStoragePreference.Compact;
+    /// <summary>Budget for serialized unchanged-field embeddings reused within this store instance. Zero disables reuse.</summary>
+    public long DocumentCacheSizeBytes { get; set; } = 8 * 1024 * 1024;
     /// <summary>Portable direct TextEmbedding records are compact by default after any dimensional reduction.</summary>
     public EmbeddingVectorFormat PersistedRecordFormat { get; set; } = EmbeddingVectorFormat.Int8;
 
     internal void Validate()
     {
+        if (DocumentCacheSizeBytes < 0) throw new InvalidOperationException("Embeddings.DocumentCacheSizeBytes cannot be negative.");
         if (OutputDimensions is <= 0) throw new InvalidOperationException("Embeddings.OutputDimensions must be greater than zero when specified.");
         if (PersistedRecordFormat == EmbeddingVectorFormat.Unspecified) throw new InvalidOperationException("Embeddings.PersistedRecordFormat cannot be Unspecified.");
     }

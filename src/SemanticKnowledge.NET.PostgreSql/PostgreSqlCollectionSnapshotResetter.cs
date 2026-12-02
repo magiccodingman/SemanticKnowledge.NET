@@ -6,6 +6,7 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
     SemanticKnowledgePostgreSqlOptions options,
     NpgsqlDataSource dataSource) :
     IKnowledgeCollectionSnapshotResetter,
+    IKnowledgeTransactionalSnapshotResetter,
     IKnowledgeCollectionSnapshotRecoveryProvider
 {
     public async Task DiscardStagedCollectionSnapshotAsync(Guid collectionId, Guid? expectedSnapshotId = null, CancellationToken cancellationToken = default)
@@ -20,6 +21,11 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
         }
 
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var collectionLock = new NpgsqlCommand($"SELECT id FROM {schema}.\"sk_collections\" WHERE id=@collection FOR UPDATE", connection, transaction))
+        {
+            collectionLock.Parameters.AddWithValue("collection", collectionId);
+            await collectionLock.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        }
         Guid? staged;
         await using (var read = new NpgsqlCommand($"SELECT staging_snapshot_id FROM {schema}.\"sk_collection_snapshot_state\" WHERE collection_id=@collection FOR UPDATE", connection, transaction))
         {
@@ -45,6 +51,16 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
         {
             deleteStage.Parameters.AddWithValue("snapshot", staged.Value); await deleteStage.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        await using (var baselineExists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=@schema AND table_name='sk_collection_snapshot_baseline')", connection, transaction))
+        {
+            baselineExists.Parameters.AddWithValue("schema", options.Schema);
+            if ((bool)(await baselineExists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) ?? false))
+            {
+                await using var deleteBaseline = new NpgsqlCommand($"DELETE FROM {schema}.\"sk_collection_snapshot_baseline\" WHERE snapshot_id=@snapshot", connection, transaction);
+                deleteBaseline.Parameters.AddWithValue("snapshot", staged.Value);
+                await deleteBaseline.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
         await using (var clear = new NpgsqlCommand($"UPDATE {schema}.\"sk_collection_snapshot_state\" SET staging_snapshot_id=NULL,staging_source_revision=NULL,staging_schema_id=NULL,staging_started_at=NULL WHERE collection_id=@collection AND staging_snapshot_id=@snapshot", connection, transaction))
         {
             clear.Parameters.AddWithValue("collection", collectionId); clear.Parameters.AddWithValue("snapshot", staged.Value); await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -56,7 +72,7 @@ internal sealed class PostgreSqlCollectionSnapshotResetter(
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var schema = Quote(options.Schema);
-        await using var command = new NpgsqlCommand($"DROP TABLE IF EXISTS {schema}.\"sk_collection_snapshot_documents\"; DROP TABLE IF EXISTS {schema}.\"sk_collection_snapshot_state\";", connection);
+        await using var command = new NpgsqlCommand($"DROP TABLE IF EXISTS {schema}.\"sk_collection_snapshot_baseline\"; DROP TABLE IF EXISTS {schema}.\"sk_collection_snapshot_documents\"; DROP TABLE IF EXISTS {schema}.\"sk_collection_snapshot_state\";", connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 

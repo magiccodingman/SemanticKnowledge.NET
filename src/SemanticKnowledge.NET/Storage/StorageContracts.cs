@@ -53,7 +53,56 @@ public interface IKnowledgeStorageProvider
     Task UpsertDocumentAsync(KnowledgeDocumentRecord document, IReadOnlyList<SemanticSourceRecord> semanticSources, CancellationToken cancellationToken = default);
     Task<KnowledgeDocumentRecord?> GetDocumentAsync(Guid documentId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsAsync(Guid? knowledgeBaseId = null, CancellationToken cancellationToken = default);
+    /// <summary>Coherent header/tags read that may omit custom values for metadata-only search results.</summary>
+    Task<KnowledgeDocumentRecord?> GetDocumentMetadataAsync(Guid documentId, CancellationToken cancellationToken = default)
+        => GetDocumentAsync(documentId, cancellationToken);
+    /// <summary>Collection-scoped canonical read; providers should avoid hydrating the rest of a knowledge base.</summary>
+    async Task<IReadOnlyList<KnowledgeDocumentRecord>> GetDocumentsInCollectionAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+        => (await GetDocumentsAsync(knowledgeBaseId, cancellationToken).ConfigureAwait(false))
+            .Where(document => document.CollectionId == collectionId).ToArray();
+    /// <summary>Header/source-hash projection for synchronization; Tags and Values may be omitted.</summary>
+    Task<IReadOnlyList<KnowledgeDocumentRecord>> GetSynchronizationDocumentsAsync(Guid knowledgeBaseId, Guid collectionId, CancellationToken cancellationToken = default)
+        => GetDocumentsInCollectionAsync(knowledgeBaseId, collectionId, cancellationToken);
     Task<IReadOnlyList<KnowledgeSearchHit>> SearchAsync(QueryEmbedding query, KnowledgeSearchRequest request, CancellationToken cancellationToken = default);
     Task DeleteDocumentAsync(Guid documentId, CancellationToken cancellationToken = default);
     Task ResetAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>Optional built-in provider capability: canonical, semantic, and lexical rows commit together.</summary>
+public interface IKnowledgeAtomicDocumentStorage
+{
+    Task UpsertDocumentWithLexicalAsync(KnowledgeDocumentRecord document,
+        IReadOnlyList<SemanticSourceRecord> semanticSources, IReadOnlyList<LexicalSourceRecord> lexicalSources,
+        CancellationToken cancellationToken = default);
+    Task DeleteDocumentWithLexicalAsync(Guid documentId, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Marks a lexical provider whose physical tables participate in its matching storage provider's transaction.</summary>
+public interface IKnowledgeTransactionalLexicalProvider
+{
+}
+
+/// <summary>Durable readiness barrier for an index replay; table existence alone does not establish completeness.</summary>
+public interface IKnowledgeLexicalIndexLifecycle
+{
+    Task CompleteRebuildAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>Reset removes the provider's complete owned state in one database transaction, retaining unrelated objects.</summary>
+public interface IKnowledgeAtomicResetStorage
+{
+}
+
+/// <summary>Conditional index replay that cannot overwrite derived rows for a concurrently changed canonical record.</summary>
+public interface IKnowledgeAtomicLexicalRebuildStorage
+{
+    Task<bool> TryReplaceDocumentLexicalAsync(KnowledgeDocumentRecord expected,
+        IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default);
+    Task<bool> TryReplaceCollectionLexicalAsync(KnowledgeCollectionRecord expected,
+        IReadOnlyList<LexicalSourceRecord> sources, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Snapshot reset hook whose physical state belongs to the matching built-in atomic-reset storage provider.</summary>
+public interface IKnowledgeTransactionalSnapshotResetter
+{
 }

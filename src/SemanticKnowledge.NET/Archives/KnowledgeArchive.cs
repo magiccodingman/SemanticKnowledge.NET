@@ -17,6 +17,12 @@ public interface IKnowledgeArchiveStorage
 public interface IKnowledgeArchiveService
 {
     Task<KnowledgeArchiveExportResult> ExportKnowledgeBaseAsync(Guid knowledgeBaseId, Stream destination, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Validates and stages the complete archive before applying canonical records.
+    /// Application is an idempotent merge, not an all-or-nothing database transaction:
+    /// cancellation, model failures, or destination write failures can leave earlier records applied.
+    /// Retrying the same validated archive resumes by upserting its stable IDs.
+    /// </summary>
     Task<KnowledgeArchiveImportResult> ImportAsync(Stream source, CancellationToken cancellationToken = default);
 }
 
@@ -93,9 +99,10 @@ internal sealed class KnowledgeArchiveService(
     {
         ArgumentNullException.ThrowIfNull(source);
         if (!source.CanRead) throw new ArgumentException("Source stream must be readable.", nameof(source));
-        await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
-
         using var zip = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
+        if (zip.Entries.GroupBy(entry => entry.FullName, StringComparer.Ordinal).Any(group => group.Count() != 1))
+            throw new InvalidDataException("Archive contains duplicate entry names.");
+
         var manifest = await ReadJsonEntryAsync(zip, "manifest.json", KnowledgeArchiveJsonContext.Default.KnowledgeArchiveManifest, cancellationToken).ConfigureAwait(false);
         if (manifest.FormatVersion != FormatVersion)
             throw new InvalidDataException($"Unsupported SemanticKnowledge archive format {manifest.FormatVersion}. This version supports format {FormatVersion}.");
@@ -103,39 +110,194 @@ internal sealed class KnowledgeArchiveService(
             throw new InvalidDataException($"Archive logical database version is {manifest.LogicalDatabaseVersion}, but this store is configured for {options.DatabaseVersion}. Import into a store configured for the archive version first, then reopen it with the registered logical migrations.");
         if (manifest.EmbeddingsIncluded)
             throw new InvalidDataException("Archive format v1 imports canonical data only; embedded vector payloads are not accepted.");
+        if (manifest.KnowledgeBaseId == Guid.Empty || manifest.SchemaCount < 0 || manifest.CollectionCount < 0 || manifest.DocumentCount < 0)
+            throw new InvalidDataException("Archive manifest contains an empty KnowledgeBase ID or a negative count.");
 
-        var archivedKnowledgeBase = await ReadJsonEntryAsync(zip, "knowledge-base.json", KnowledgeArchiveJsonContext.Default.ArchiveKnowledgeBase, cancellationToken).ConfigureAwait(false);
-        if (archivedKnowledgeBase.Id != manifest.KnowledgeBaseId)
-            throw new InvalidDataException("Archive manifest and KnowledgeBase IDs do not match.");
-        await archiveStorage.UpsertKnowledgeBaseAsync(archivedKnowledgeBase.ToRecord(), cancellationToken).ConfigureAwait(false);
-
+        var knowledgeBase = await ReadJsonEntryAsync(zip, "knowledge-base.json", KnowledgeArchiveJsonContext.Default.ArchiveKnowledgeBase, cancellationToken).ConfigureAwait(false);
         var schemas = await ReadJsonEntryAsync(zip, "schemas.json", KnowledgeArchiveJsonContext.Default.ArchiveSchemaArray, cancellationToken).ConfigureAwait(false);
-        foreach (var archivedSchema in schemas)
-            await store.EnsureSchemaAsync(archivedSchema.ToDefinition(), cancellationToken).ConfigureAwait(false);
-
         var collections = await ReadJsonEntryAsync(zip, "collections.json", KnowledgeArchiveJsonContext.Default.ArchiveCollectionArray, cancellationToken).ConfigureAwait(false);
-        await ImportCollectionsAsync(collections, manifest.KnowledgeBaseId, cancellationToken).ConfigureAwait(false);
+        if (knowledgeBase.Id != manifest.KnowledgeBaseId || string.IsNullOrWhiteSpace(knowledgeBase.Title) || knowledgeBase.Description is null || knowledgeBase.Tags is null || knowledgeBase.Tags.Any(tag => tag is null))
+            throw new InvalidDataException("Archive KnowledgeBase identity or metadata is invalid.");
+        if (schemas.Length != manifest.SchemaCount || collections.Length != manifest.CollectionCount)
+            throw new InvalidDataException("Archive schema or Collection counts do not match the manifest.");
 
-        var documentsEntry = zip.GetEntry("documents.jsonl") ?? throw new InvalidDataException("Archive is missing documents.jsonl.");
+        var schemaMap = ValidateArchiveSchemas(schemas);
+        var collectionMap = ValidateArchiveCollections(collections, manifest.KnowledgeBaseId, schemaMap);
+
+        // Spool only validated JSONL. This bounds memory and ensures the applied bytes are exactly
+        // those checked even if the caller's input stream is backed by a concurrently modified file.
+        var temporaryPath = Path.Combine(Path.GetTempPath(), $"semantic-knowledge-import-{Guid.NewGuid():N}.jsonl");
+        await using var validated = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            64 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+        var ids = new HashSet<Guid>();
+        var externalIds = new HashSet<(Guid CollectionId, string ExternalId)>();
         var documentCount = 0;
-        await using (var documentStream = documentsEntry.Open())
-        using (var reader = new StreamReader(documentStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16 * 1024, leaveOpen: false))
+        var documentsEntry = zip.GetEntry("documents.jsonl") ?? throw new InvalidDataException("Archive is missing documents.jsonl.");
+        await using (var documentsStream = documentsEntry.Open())
+        using (var reader = new StreamReader(documentsStream, Encoding.UTF8, true, 16 * 1024, leaveOpen: false))
+        await using (var writer = new StreamWriter(validated, new UTF8Encoding(false), 16 * 1024, leaveOpen: true))
         {
             while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                var archivedDocument = JsonSerializer.Deserialize(line, KnowledgeArchiveJsonContext.Default.ArchiveDocument)
-                    ?? throw new InvalidDataException($"documents.jsonl record {documentCount + 1} deserialized to null.");
-                if (archivedDocument.KnowledgeBaseId != manifest.KnowledgeBaseId)
-                    throw new InvalidDataException($"Document {archivedDocument.Id} belongs to a different KnowledgeBase than the archive manifest.");
-                await store.UpsertDocumentAsync(archivedDocument.ToInput(), cancellationToken).ConfigureAwait(false);
+                ArchiveDocument document;
+                try
+                {
+                    document = JsonSerializer.Deserialize(line, KnowledgeArchiveJsonContext.Default.ArchiveDocument)
+                        ?? throw new InvalidDataException($"documents.jsonl record {documentCount + 1} is null.");
+                }
+                catch (JsonException exception)
+                {
+                    throw new InvalidDataException($"documents.jsonl record {documentCount + 1} is invalid JSON.", exception);
+                }
+                ValidateArchiveDocument(document, manifest.KnowledgeBaseId, schemaMap, collectionMap);
+                if (!ids.Add(document.Id)) throw new InvalidDataException($"Document ID {document.Id} is duplicated.");
+                if (!string.IsNullOrWhiteSpace(document.ExternalId) && !externalIds.Add((document.CollectionId, document.ExternalId)))
+                    throw new InvalidDataException($"ExternalId '{document.ExternalId}' is duplicated in Collection {document.CollectionId}.");
+                await writer.WriteLineAsync(JsonSerializer.Serialize(document, KnowledgeArchiveJsonContext.Default.ArchiveDocument).AsMemory(), cancellationToken).ConfigureAwait(false);
                 documentCount++;
+            }
+            await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        if (documentCount != manifest.DocumentCount)
+            throw new InvalidDataException($"Archive manifest declares {manifest.DocumentCount} documents but contains {documentCount}.");
+
+        // No imported canonical record has been written before complete structural validation.
+        await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        var existingCollections = await storage.GetCollectionsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        foreach (var collection in collections)
+            if (existingCollections.Any(existing => existing.Id == collection.Id && existing.KnowledgeBaseId != manifest.KnowledgeBaseId))
+                throw new InvalidDataException($"Collection {collection.Id} already belongs to another KnowledgeBase.");
+        var mergedParents = existingCollections.Where(item => item.KnowledgeBaseId == manifest.KnowledgeBaseId)
+            .ToDictionary(item => item.Id, item => item.ParentCollectionId);
+        foreach (var collection in collections) mergedParents[collection.Id] = collection.ParentCollectionId;
+        ValidateParentGraph(mergedParents);
+
+        validated.Position = 0;
+        using (var reader = new StreamReader(validated, Encoding.UTF8, false, 16 * 1024, leaveOpen: true))
+        {
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            {
+                var document = JsonSerializer.Deserialize(line, KnowledgeArchiveJsonContext.Default.ArchiveDocument)!;
+                var existing = await storage.GetDocumentAsync(document.Id, cancellationToken).ConfigureAwait(false);
+                if (existing is not null && existing.KnowledgeBaseId != manifest.KnowledgeBaseId)
+                    throw new InvalidDataException($"Document {document.Id} already belongs to another KnowledgeBase.");
             }
         }
 
-        if (documentCount != manifest.DocumentCount)
-            throw new InvalidDataException($"Archive manifest declares {manifest.DocumentCount} documents but {documentCount} were imported.");
+        // Operational failures during this merge can leave an applied prefix. Stable IDs make retry safe.
+        await archiveStorage.UpsertKnowledgeBaseAsync(knowledgeBase.ToRecord(), cancellationToken).ConfigureAwait(false);
+        foreach (var schema in schemas)
+            await store.EnsureSchemaAsync(schemaMap[schema.Id], cancellationToken).ConfigureAwait(false);
+        await ImportCollectionsAsync(collections, manifest.KnowledgeBaseId, cancellationToken).ConfigureAwait(false);
+        validated.Position = 0;
+        using (var reader = new StreamReader(validated, Encoding.UTF8, false, 16 * 1024, leaveOpen: true))
+        {
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            {
+                var document = JsonSerializer.Deserialize(line, KnowledgeArchiveJsonContext.Default.ArchiveDocument)!;
+                await store.UpsertDocumentAsync(document.ToInput(), cancellationToken).ConfigureAwait(false);
+            }
+        }
         return new KnowledgeArchiveImportResult(manifest.KnowledgeBaseId, schemas.Length, collections.Length, documentCount);
+    }
+
+
+    private static Dictionary<Guid, KnowledgeSchemaDefinition> ValidateArchiveSchemas(ArchiveSchema[] schemas)
+    {
+        var result = new Dictionary<Guid, KnowledgeSchemaDefinition>();
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fieldIds = new HashSet<Guid>();
+        foreach (var archived in schemas)
+        {
+            if (archived is null || archived.DisplayName is null || archived.Fields is null || archived.Fields.Any(field => field is null || field.DisplayName is null))
+                throw new InvalidDataException("Archive schema or schema fields are null.");
+            KnowledgeSchemaDefinition schema;
+            try
+            {
+                schema = archived.ToDefinition();
+                schema.Validate();
+            }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
+            {
+                throw new InvalidDataException($"Archive schema '{archived.Key}' is invalid.", exception);
+            }
+            if (!result.TryAdd(schema.Id, schema) || !keys.Add(schema.Key))
+                throw new InvalidDataException("Archive schema IDs and keys must be unique.");
+            foreach (var field in schema.Fields)
+            {
+                if (string.IsNullOrWhiteSpace(field.Key) || !Enum.IsDefined(field.Type) || !Enum.IsDefined(field.SemanticMode) || !fieldIds.Add(field.Id))
+                    throw new InvalidDataException($"Archive field '{field.Key}' has an invalid type, mode, key, or duplicate ID.");
+            }
+        }
+        return result;
+    }
+
+    private static Dictionary<Guid, ArchiveCollection> ValidateArchiveCollections(ArchiveCollection[] collections, Guid knowledgeBaseId, IReadOnlyDictionary<Guid, KnowledgeSchemaDefinition> schemas)
+    {
+        var result = new Dictionary<Guid, ArchiveCollection>();
+        var externalIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var collection in collections)
+        {
+            if (collection is null || collection.Id == Guid.Empty || collection.KnowledgeBaseId != knowledgeBaseId ||
+                string.IsNullOrWhiteSpace(collection.Title) || collection.Description is null || collection.Tags is null || collection.Tags.Any(tag => tag is null))
+                throw new InvalidDataException("Archive Collection identity or metadata is invalid.");
+            if (!result.TryAdd(collection.Id, collection))
+                throw new InvalidDataException($"Collection ID {collection.Id} is duplicated.");
+            if (collection.DefaultSchemaId is { } schemaId && !schemas.ContainsKey(schemaId))
+                throw new InvalidDataException($"Collection {collection.Id} references missing schema {schemaId}.");
+            if (!string.IsNullOrWhiteSpace(collection.ExternalId) && !externalIds.Add(collection.ExternalId))
+                throw new InvalidDataException($"Collection ExternalId '{collection.ExternalId}' is duplicated.");
+        }
+        ValidateParentGraph(result.ToDictionary(pair => pair.Key, pair => pair.Value.ParentCollectionId));
+        return result;
+    }
+
+    private static void ValidateParentGraph(IReadOnlyDictionary<Guid, Guid?> parents)
+    {
+        var completed = new HashSet<Guid>();
+        foreach (var id in parents.Keys)
+        {
+            var path = new HashSet<Guid>();
+            Guid? current = id;
+            while (current is { } node && !completed.Contains(node))
+            {
+                if (!parents.TryGetValue(node, out var parent))
+                    throw new InvalidDataException("Collection hierarchy has a missing or foreign KnowledgeBase parent.");
+                if (!path.Add(node)) throw new InvalidDataException("Collection hierarchy contains a cycle.");
+                current = parent;
+            }
+            completed.UnionWith(path);
+        }
+    }
+
+    private static void ValidateArchiveDocument(ArchiveDocument document, Guid knowledgeBaseId,
+        IReadOnlyDictionary<Guid, KnowledgeSchemaDefinition> schemas, IReadOnlyDictionary<Guid, ArchiveCollection> collections)
+    {
+        if (document.Id == Guid.Empty || document.KnowledgeBaseId != knowledgeBaseId || !collections.ContainsKey(document.CollectionId) ||
+            !schemas.TryGetValue(document.SchemaId, out var schema) || string.IsNullOrWhiteSpace(document.Title) ||
+            document.Description is null || document.Tags is null || document.Tags.Any(tag => tag is null) || document.Values is null)
+            throw new InvalidDataException($"Document {document.Id} has invalid identity, metadata, Collection, or schema.");
+        var values = new Dictionary<string, KnowledgeValue>(StringComparer.OrdinalIgnoreCase);
+        foreach (var value in document.Values)
+        {
+            if (value is null || string.IsNullOrWhiteSpace(value.Key))
+                throw new InvalidDataException($"Document {document.Id} has a null value or empty field key.");
+            var field = schema.Fields.SingleOrDefault(field => string.Equals(field.Key, value.Key.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (field is null || field.Type != value.Type)
+                throw new InvalidDataException($"Document {document.Id} field '{value.Key}' is unknown or has the wrong type.");
+            if ((value.Type != KnowledgeFieldType.Text && value.Text is not null) ||
+                (value.Type != KnowledgeFieldType.Int64 && value.Int64 is not null) ||
+                (value.Type != KnowledgeFieldType.Decimal && value.Decimal is not null) ||
+                (value.Type != KnowledgeFieldType.Boolean && value.Boolean is not null) ||
+                (value.Type != KnowledgeFieldType.DateTimeOffset && value.DateTimeOffset is not null) ||
+                (value.Type != KnowledgeFieldType.Guid && value.Guid is not null))
+                throw new InvalidDataException($"Document {document.Id} field '{value.Key}' contains data for a different type.");
+            if (!values.TryAdd(value.Key.Trim(), value.ToKnowledgeValue()))
+                throw new InvalidDataException($"Document {document.Id} field '{value.Key}' is duplicated.");
+        }
+        foreach (var field in schema.Fields.Where(field => field.Required && !field.System))
+            if (!values.ContainsKey(field.Key)) throw new InvalidDataException($"Document {document.Id} is missing required field '{field.Key}'.");
     }
 
     private async Task ImportCollectionsAsync(ArchiveCollection[] collections, Guid knowledgeBaseId, CancellationToken cancellationToken)

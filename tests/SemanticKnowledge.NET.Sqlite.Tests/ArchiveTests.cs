@@ -73,6 +73,8 @@ public sealed class ArchiveTests
             await using var target = Build(targetPath, "archive-version-v2", 2);
             var exception = await Assert.ThrowsAsync<InvalidDataException>(() => target.GetRequiredService<IKnowledgeArchiveService>().ImportAsync(archive, cancellationToken));
             Assert.Contains("logical database version", exception.Message, StringComparison.OrdinalIgnoreCase);
+            // Invalid archives are rejected before initialization; initialize explicitly before querying the raw storage SPI.
+            await target.GetRequiredService<ISemanticKnowledgeStore>().InitializeAsync(cancellationToken);
             Assert.Null(await target.GetRequiredService<IKnowledgeArchiveStorage>().GetKnowledgeBaseAsync(kb.Id, cancellationToken));
         }
         finally { Delete(sourcePath); Delete(targetPath); }

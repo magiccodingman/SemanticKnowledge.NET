@@ -21,6 +21,7 @@ public static class SemanticKnowledgeServiceCollectionExtensions
         if (options.LexicalOnly)
             services.TryAddSingleton<IKnowledgeEmbeddingProvider, UnavailableKnowledgeEmbeddingProvider>();
         services.AddSingleton(options);
+        services.AddSingleton<KnowledgeEmbeddingReuse>();
         services.AddSingleton<SemanticKnowledgeStore>();
         services.AddSingleton<ISemanticKnowledgeStore, SnapshotAwareSemanticKnowledgeStore>();
         services.AddSingleton<IKnowledgeSynchronizationService, KnowledgeSynchronizationService>();
