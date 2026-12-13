@@ -37,8 +37,8 @@ The store handles:
 - weighted semantic fields whose enabled weights must total exactly **100**;
 - whole-field or automatically chunked semantic text;
 - database-native vector candidate search;
-- shared/versioned scoring from `OnnxTextEmbeddings.NET`;
-- automatic local text embedding through `OnnxTextEmbeddings.NET`;
+- shared/versioned scoring from `TextEmbeddings.NET`;
+- automatic local text embedding through `TextEmbeddings.NET`;
 - optional HTTP/custom embedding APIs;
 - precomputed `QueryEmbedding` input when a caller already embedded the query;
 - embedding-space fingerprints and dimension compatibility checks;
@@ -90,7 +90,7 @@ Remote/custom embedding APIs:
 dotnet add package SemanticKnowledge.NET.Http
 ```
 
-The managed core consumes the published `OnnxTextEmbeddings.NET` NuGet package. SemanticKnowledge.NET does not copy its tokenizer, chunking, vector math, dimensional-reduction, fingerprint, or scoring implementations.
+The managed core consumes the published `TextEmbeddings.NET` NuGet package. SemanticKnowledge.NET does not copy its tokenizer, chunking, vector math, dimensional-reduction, fingerprint, or scoring implementations.
 
 ## Five-minute SQLite start
 
@@ -104,7 +104,7 @@ builder.Services
     .UseOnnxEmbeddings();
 ```
 
-`UseOnnxEmbeddings()` uses `OnnxTextEmbeddings.NET`, including its default Jasper model/download/cache behavior.
+`UseOnnxEmbeddings()` uses `TextEmbeddings.NET`, including its default Jasper model/download/cache behavior.
 
 Create a knowledge space and Collection:
 
@@ -339,7 +339,7 @@ builder.Services.AddSemanticKnowledge(options =>
 });
 ```
 
-Dimension reduction is **lossy**. SemanticKnowledge uses the deterministic direct-chunk/query reduction supplied by `OnnxTextEmbeddings.NET` and persists the resulting child embedding-space fingerprint.
+Dimension reduction is **lossy**. SemanticKnowledge uses the deterministic direct-chunk/query reduction supplied by `TextEmbeddings.NET` and persists the resulting child embedding-space fingerprint.
 
 It never silently reduces dimensions simply because a backend has a limit. This matters for SQL Server: the native vector surface supports at most 1,998 dimensions, so a 2,048-dimensional model requires an explicit choice such as 1,998, 1,536, or 1,024.
 
