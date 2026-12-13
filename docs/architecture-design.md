@@ -3,7 +3,7 @@
 > **Status:** Canonical implementation blueprint for the initial SemanticKnowledge.NET architecture.  
 > **Repository:** `magiccodingman/SemanticKnowledge.NET`  
 > **Target:** .NET 10, NativeAOT-friendly, provider-based storage, opinionated semantic knowledge retrieval.  
-> **Primary dependency:** the published `OnnxTextEmbeddings.NET` NuGet ecosystem.  
+> **Primary dependency:** the published `TextEmbeddings.NET` NuGet ecosystem.
 > **Implementation note:** this document intentionally specifies the intended product and engineering contract before implementation begins.
 
 ---
@@ -20,7 +20,7 @@ The product goal is much simpler:
 
 The important architectural distinction from a conventional vector store is that **the hierarchy itself is semantic**. A KnowledgeBase contains a recursive tree of Collections. Collections have Title, Description, and Tags, are embedded, and can therefore participate in routing. Documents have required system metadata plus strongly typed or runtime-defined custom fields. Semantic search can be global, explicitly scoped, or use Smart Search to determine which collections are relevant before searching their contents.
 
-All supported database providers should keep broad filtering and vector candidate retrieval **inside the database**. Only a bounded candidate set crosses into .NET for the shared, versioned scoring logic already supplied by `OnnxTextEmbeddings.NET`.
+All supported database providers should keep broad filtering and vector candidate retrieval **inside the database**. Only a bounded candidate set crosses into .NET for the shared, versioned scoring logic already supplied by `TextEmbeddings.NET`.
 
 SQLite/sqlite-vec is the frictionless default and primary target. PostgreSQL/pgvector and SQL Server 2025/Azure SQL are first-class providers using the same logical model and public API.
 
@@ -314,11 +314,11 @@ Owns the provider-independent product:
 - export/import logical model;
 - shared diagnostics;
 - AOT-safe serialization contracts;
-- integration with the published `OnnxTextEmbeddings.NET` semantic primitives/scoring model.
+- integration with the published `TextEmbeddings.NET` semantic primitives/scoring model.
 
 The v1 design deliberately depends on the **published NuGet package**, not a project reference to the sibling repository.
 
-If implementation exposes a defect in `OnnxTextEmbeddings.NET`, work that depends on the defect should stop and report the upstream issue rather than copying/fixing upstream behavior inside SemanticKnowledge.NET.
+If implementation exposes a defect in `TextEmbeddings.NET`, work that depends on the defect should stop and report the upstream issue rather than copying/fixing upstream behavior inside SemanticKnowledge.NET.
 
 ### 5.2 Provider packages
 
@@ -327,15 +327,15 @@ Each provider package references `SemanticKnowledge.NET` and the corresponding p
 ```text
 SemanticKnowledge.NET.Sqlite
   ├── SemanticKnowledge.NET
-  └── OnnxTextEmbeddings.NET.SqliteVec
+  └── TextEmbeddings.NET.SqliteVec
 
 SemanticKnowledge.NET.PostgreSql
   ├── SemanticKnowledge.NET
-  └── OnnxTextEmbeddings.NET.PgVector
+  └── TextEmbeddings.NET.PgVector
 
 SemanticKnowledge.NET.SqlServer
   ├── SemanticKnowledge.NET
-  └── OnnxTextEmbeddings.NET.SqlServer
+  └── TextEmbeddings.NET.SqlServer
 ```
 
 The provider owns:
@@ -543,7 +543,7 @@ JSON MAY be used as an auxiliary serialization/cache format, but v1 filtering mu
 - optional source/context text if required to faithfully round-trip the direct embedding record;
 - source hash.
 
-The exact serialized payload should use the existing `OnnxTextEmbeddings.NET` serialization/protocol facilities where possible instead of inventing a second representation.
+The exact serialized payload should use the existing `TextEmbeddings.NET` serialization/protocol facilities where possible instead of inventing a second representation.
 
 ### 7.9 Vector generation tables
 
@@ -629,7 +629,7 @@ Text-like fields support:
 ```text
 None     // never embedded
 Whole    // one semantic source/embedding operation for the field
-Chunked  // OnnxTextEmbeddings.NET document chunking; one direct source per chunk
+Chunked  // TextEmbeddings.NET document chunking; one direct source per chunk
 ```
 
 Numeric/date/bool/Guid fields are relational facts and should reject semantic configuration in v1.
@@ -653,7 +653,7 @@ Biography    30
 
 Invalid totals fail during schema registration/update. Do not silently normalize them because silent normalization hides configuration mistakes.
 
-The existing `OnnxTextEmbeddings.NET` scorer uses its own versioned weight semantics rather than percentage multiplication. SemanticKnowledge therefore defines a versioned conversion profile, e.g. `SemanticWeightProfileV1`, that converts percentages into the scorer's effective field weights deterministically while retaining the developer-facing sum-to-100 model.
+The existing `TextEmbeddings.NET` scorer uses its own versioned weight semantics rather than percentage multiplication. SemanticKnowledge therefore defines a versioned conversion profile, e.g. `SemanticWeightProfileV1`, that converts percentages into the scorer's effective field weights deterministically while retaining the developer-facing sum-to-100 model.
 
 One reasonable V1 mapping is:
 
@@ -784,7 +784,7 @@ If Jasper is natively 2048-dimensional, this creates a deterministic 1024-dimens
 
 The library must document clearly that dimensional reduction is lossy. It should not imply that 1024 is semantically identical to 2048.
 
-### 11.4 Reuse OnnxTextEmbeddings.NET direct reduction
+### 11.4 Reuse TextEmbeddings.NET direct reduction
 
 For direct document chunks, use:
 
@@ -861,7 +861,7 @@ It is not the universal database default because other vector engines expose dif
 
 ### 13.1 Default local ONNX provider
 
-The blessed easy path uses the published `OnnxTextEmbeddings.NET` NuGet.
+The blessed easy path uses the published `TextEmbeddings.NET` NuGet.
 
 Reuse upstream abstractions for:
 
@@ -1178,7 +1178,7 @@ Provider integration tests must prove filter+vector behavior. If an upstream ada
 
 ## 18. Database-native candidate retrieval and scoring
 
-The current `OnnxTextEmbeddings.NET` database adapters already define the preferred architecture:
+The current `TextEmbeddings.NET` database adapters already define the preferred architecture:
 
 ```text
 QueryEmbedding
@@ -1489,7 +1489,7 @@ SQLite is the default and most frictionless provider.
 
 ### 24.1 Dependencies
 
-Use the published `OnnxTextEmbeddings.NET.SqliteVec` NuGet adapter and its tested sqlite-vec dependency/loading helpers wherever possible.
+Use the published `TextEmbeddings.NET.SqliteVec` NuGet adapter and its tested sqlite-vec dependency/loading helpers wherever possible.
 
 ### 24.2 Search
 
@@ -1532,7 +1532,7 @@ Do not invent application-level compression of source text/vectors. The primary 
 
 ### 25.1 Dependencies
 
-Use `OnnxTextEmbeddings.NET.PgVector` and the appropriate Npgsql/pgvector dependencies.
+Use `TextEmbeddings.NET.PgVector` and the appropriate Npgsql/pgvector dependencies.
 
 ### 25.2 Startup
 
@@ -1568,7 +1568,7 @@ SQL Server 2025/Azure SQL native vector support.
 
 ### 26.2 Dependencies
 
-Use the published `OnnxTextEmbeddings.NET.SqlServer` adapter and `Microsoft.Data.SqlClient` provider as appropriate.
+Use the published `TextEmbeddings.NET.SqlServer` adapter and `Microsoft.Data.SqlClient` provider as appropriate.
 
 ### 26.3 Dimension rule
 
@@ -1634,7 +1634,7 @@ Hybrid candidate sets could use deterministic fusion such as RRF or an optional 
 
 ### 29.1 V1 does NOT include a neural reranker
 
-Do not confuse the existing shared `DefaultV1` deterministic candidate scorer in `OnnxTextEmbeddings.NET` with a cross-encoder/neural reranker.
+Do not confuse the existing shared `DefaultV1` deterministic candidate scorer in `TextEmbeddings.NET` with a cross-encoder/neural reranker.
 
 The initial SemanticKnowledge pipeline does not require an additional model reranker because:
 
@@ -1735,7 +1735,7 @@ The stored `TextEmbedding` source/token metadata is deliberately retained now so
 
 ## 31. Shared ONNX runtime/queue concerns
 
-SemanticKnowledge.NET should not own ONNX session scheduling, model health, model copies, or inference queue logic. `OnnxTextEmbeddings.NET` already owns those concerns for embeddings.
+SemanticKnowledge.NET should not own ONNX session scheduling, model health, model copies, or inference queue logic. `TextEmbeddings.NET` already owns those concerns for embeddings.
 
 When a separate local reranker library is added in the future, it should initially own its own inference runtime abstraction.
 
@@ -2157,7 +2157,7 @@ on:
 
 The repository already has a `release` branch and the NuGet trusted-publisher relationship is configured for that repository/branch.
 
-The workflow should adapt the established `OnnxTextEmbeddings.NET` release pattern:
+The workflow should adapt the established `TextEmbeddings.NET` release pattern:
 
 1. checkout full history/tags;
 2. setup .NET 10;
@@ -2354,7 +2354,7 @@ Expose useful diagnostics without forcing a monitoring framework:
 - candidate count;
 - shared scoring profile/version;
 - optional provider-native similarity diagnostics;
-- embedding provider diagnostics forwarded from `OnnxTextEmbeddings.NET` where useful.
+- embedding provider diagnostics forwarded from `TextEmbeddings.NET` where useful.
 
 Do not expose secrets or connection strings through diagnostics.
 
@@ -2530,7 +2530,7 @@ At the end of this phase the library should already be genuinely useful for a pe
 
 ## 48. Upstream dependency boundary
 
-`OnnxTextEmbeddings.NET` is deliberately responsible for the semantic primitives already implemented there.
+`TextEmbeddings.NET` is deliberately responsible for the semantic primitives already implemented there.
 
 SemanticKnowledge should consume those abstractions from NuGet and benefit automatically from compatible upstream improvements.
 
@@ -2546,7 +2546,7 @@ SemanticKnowledge owns:
 - hydration/sync/export;
 - future reranker/evidence orchestration.
 
-`OnnxTextEmbeddings.NET` owns:
+`TextEmbeddings.NET` owns:
 
 - local embedding inference;
 - tokenizer/chunking;
@@ -2611,7 +2611,7 @@ All while maintaining one central design principle:
 
 Implementation should re-check these sources rather than relying on stale copied assumptions:
 
-- `magiccodingman/OnnxTextEmbeddings.NET` README and `docs/` — semantic primitives, database adapters, scoring, dimension reduction, NativeAOT/interop precedent.
+- `magiccodingman/TextEmbeddings.NET` README and `docs/` — semantic primitives, database adapters, scoring, dimension reduction, NativeAOT/interop precedent.
 - Microsoft SQL Server 2025 VECTOR / VECTOR_DISTANCE / vector-index documentation.
 - pgvector official repository/documentation.
 - sqlite-vec official repository/documentation.

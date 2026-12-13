@@ -21,7 +21,7 @@ var request = new KnowledgeSearchRequest
 var hits = await store.SearchAsync("restore the postgres backup", request);
 ```
 
-`CandidateCount` is optional. Providers use bounded candidate retrieval and rerank evidence using the pinned `OnnxTextEmbeddings.NET` scoring contract. `Top` controls final documents, not raw chunks.
+`CandidateCount` is optional. Providers use bounded candidate retrieval and rerank evidence using the pinned `TextEmbeddings.NET` scoring contract. `Top` controls final documents, not raw chunks.
 
 You may also call the `QueryEmbedding` overload. SemanticKnowledge validates dimensions and embedding-space fingerprint before search; same dimensions alone are not considered compatibility.
 
@@ -53,7 +53,7 @@ Raw scores from those engines are provider-specific. SemanticKnowledge does not 
 
 ## Easy hybrid search
 
-`Hybrid()` is convenience syntax for one semantic stage plus one lexical stage. Results are combined with Reciprocal Rank Fusion (RRF), using the RRF implementation supplied by `OnnxTextEmbeddings.NET` 0.1.2.
+`Hybrid()` is convenience syntax for one semantic stage plus one lexical stage. Results are combined with Reciprocal Rank Fusion (RRF), using the RRF implementation supplied by `TextEmbeddings.NET` 0.1.2.
 
 ```csharp
 var hits = await store.SearchAsync(

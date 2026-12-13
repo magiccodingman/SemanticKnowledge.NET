@@ -26,7 +26,7 @@ Improve Collection titles/descriptions/tags and verify the query's relevant subt
 
 ## HTTP/custom embeddings and database candidate scoring
 
-Database adapters use `OnnxTextEmbeddings.NET`'s public `ISemanticCandidateReranker` contract. When ONNX embeddings are not configured, SemanticKnowledge resolves the pinned upstream reranker in an isolated container with warmup disabled; it does not copy or fork the upstream scoring formula and does not start model download/warmup.
+Database adapters use `TextEmbeddings.NET`'s public `ISemanticCandidateReranker` contract. When ONNX embeddings are not configured, SemanticKnowledge resolves the pinned upstream reranker in an isolated container with warmup disabled; it does not copy or fork the upstream scoring formula and does not start model download/warmup.
 
 ## Native caller receives an error code
 

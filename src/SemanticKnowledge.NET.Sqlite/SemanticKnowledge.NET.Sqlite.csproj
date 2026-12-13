@@ -11,7 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../SemanticKnowledge.NET/SemanticKnowledge.NET.csproj" />
-    <PackageReference Include="OnnxTextEmbeddings.NET.SqliteVec" />
+    <PackageReference Include="TextEmbeddings.NET.SqliteVec" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
   </ItemGroup>

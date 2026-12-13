@@ -1,6 +1,6 @@
 # SemanticKnowledge.Quickstart
 
-A minimal SQLite + local ONNX example. The first run may download the default embedding model through `OnnxTextEmbeddings.NET`.
+A minimal SQLite + local ONNX example. The first run may download the default embedding model through `TextEmbeddings.NET`.
 
 ```bash
 dotnet run --project samples/SemanticKnowledge.Quickstart

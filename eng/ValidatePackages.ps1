@@ -23,6 +23,13 @@ foreach ($id in $config.packageIds) {
         if ([string]$metadata.id -ne $id) { throw "Unexpected package id '$($metadata.id)' in $package." }
         if ([string]$metadata.version -ne $Version) { throw "Unexpected package version '$($metadata.version)' in $package." }
         if (-not $metadata.license) { throw "$package is missing license metadata." }
+        foreach ($dependency in @($metadata.dependencies.group.dependency)) {
+            if (-not $dependency) { continue }
+            if ([string]$dependency.id -match '^Onnx(ModelRuntime|TextEmbeddings)\.NET(?:\.|$)' -or
+                [string]$dependency.version -match '-(?:review|dai[0-9]+)\.') {
+                throw "$package contains superseded or research dependency '$($dependency.id) $($dependency.version)'."
+            }
+        }
         $licenseElement = $metadata.license
         if ([string]$licenseElement.type -ne 'file' -or [string]$licenseElement.InnerText -ne 'LICENSE') {
             throw "$package must declare the bundled LICENSE file in NuGet metadata."
