@@ -10,7 +10,7 @@ services.AddSemanticKnowledge()
     .UseOnnxEmbeddings();
 ```
 
-The provider loads sqlite-vec through the published `OnnxTextEmbeddings.NET.SqliteVec` package. Canonical data uses normal SQLite tables; vectors live in a generation-specific `vec0` virtual table.
+The provider loads sqlite-vec through the published `TextEmbeddings.NET.SqliteVec` package. Canonical data uses normal SQLite tables; vectors live in a generation-specific `vec0` virtual table.
 
 Compact storage is native INT8 with cosine distance. MaximumPrecision uses Float32. FP16/INT4 are not advertised as sqlite-vec index formats because sqlite-vec does not natively provide those searchable types.
 

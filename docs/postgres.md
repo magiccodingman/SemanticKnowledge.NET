@@ -47,7 +47,7 @@ var lexical = await store.SearchAsync(
             KnowledgeSearchField.Body()));
 ```
 
-Semantic pgvector ranks and PostgreSQL text ranks are never mixed numerically. SemanticKnowledge delegates stage fusion to the RRF implementation from `OnnxTextEmbeddings.NET`.
+Semantic pgvector ranks and PostgreSQL text ranks are never mixed numerically. SemanticKnowledge delegates stage fusion to the RRF implementation from `TextEmbeddings.NET`.
 
 Canonical schemas, typed EAV values, filters, recursive Collection scope, Smart hybrid routing, lexical-index rebuilds, and vector generations use the same provider-neutral semantics as SQLite.
 

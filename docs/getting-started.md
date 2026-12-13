@@ -9,7 +9,7 @@ dotnet add package SemanticKnowledge.NET
 dotnet add package SemanticKnowledge.NET.Sqlite
 ```
 
-The SQLite package uses the published `OnnxTextEmbeddings.NET` family for embeddings and sqlite-vec integration.
+The SQLite package uses the published `TextEmbeddings.NET` family for embeddings and sqlite-vec integration.
 
 ## Register the store
 
